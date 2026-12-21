@@ -1,6 +1,5 @@
 package com.dristmechanic.dristmechanic.entity;
 
-import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.PathfinderMob;
@@ -94,7 +93,8 @@ public class SmartMeleeAttackGoal extends Goal {
     public void start() {
         LivingEntity target = this.mob.getTarget();
         if (target != null) {
-            this.mob.getNavigation().moveTo(target.getX(), target.getY(), target.getZ(), this.speedModifier);
+            // FIX: moveTo(Entity) включает трекинг цели и точность 0 в BotNavigation
+            this.mob.getNavigation().moveTo(target, this.speedModifier);
         }
         this.mob.setAggressive(true);
         this.ticksUntilNextPathRecalculation = 0;
@@ -159,11 +159,12 @@ public class SmartMeleeAttackGoal extends Goal {
                 if (distSqr > 1024.0D) this.ticksUntilNextPathRecalculation += 10;
                 else if (distSqr > 256.0D) this.ticksUntilNextPathRecalculation += 5;
 
-                if (!this.mob.getNavigation().moveTo(target.getX(), target.getY(), target.getZ(), this.speedModifier)) {
+                // FIX: трекинг цели вместо статичной точки
+                if (!this.mob.getNavigation().moveTo(target, this.speedModifier)) {
                     this.ticksUntilNextPathRecalculation += 15;
                 }
             } else if (this.mob.getNavigation().isDone()) {
-                this.mob.getNavigation().moveTo(target.getX(), target.getY(), target.getZ(), this.speedModifier);
+                this.mob.getNavigation().moveTo(target, this.speedModifier);
             }
         }
     }
@@ -201,6 +202,12 @@ public class SmartMeleeAttackGoal extends Goal {
 
             this.attackAnimationTicks++;
 
+            // FIX: после короткого импульса в конце цикла снова включаем анимацию,
+            // чтобы каждый следующий удар проигрывался с начала (GeckoLib thenPlay не рестартит сам)
+            if (this.mob instanceof AnimatedAttacker aa && !aa.isAttackingState()) {
+                aa.setAttackingState(true);
+            }
+
             if (this.attackAnimationTicks == this.attackImpactFrame) {
                 if (!isOnCooldown()) {
                     if (this.pendingTarget != null && this.pendingTarget.isAlive()) {
@@ -216,6 +223,10 @@ public class SmartMeleeAttackGoal extends Goal {
             if (this.attackAnimationTicks >= this.attackAnimationLength) {
                 this.attackAnimationTicks = 0;
                 this.hasCompletedOneCycle = true;
+                // FIX: гасим флаг на 1 тик, если продолжаем серию ударов -> анимация рестартует
+                if (!shouldStop && this.mob instanceof AnimatedAttacker attacker) {
+                    attacker.setAttackingState(false);
+                }
             }
 
             if (shouldStop && this.hasCompletedOneCycle && this.attackAnimationTicks == 0) {
