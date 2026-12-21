@@ -96,7 +96,7 @@ public class TotebotEntity extends Monster implements GeoEntity, AnimatedAttacke
     @Override
     @NotNull
     protected PathNavigation createNavigation(@NotNull Level level) {
-        return new SmoothPathNavigation(this, level);
+        return new BotNavigation(this, level);
     }
 
     @NotNull

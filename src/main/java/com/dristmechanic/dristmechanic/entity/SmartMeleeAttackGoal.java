@@ -173,8 +173,6 @@ public class SmartMeleeAttackGoal extends Goal {
         LivingEntity target = this.mob.getTarget();
 
         if (this.mob instanceof AnimatedAttacker aa && aa.getBreakingBlock() != null) {
-            this.mob.getNavigation().stop();
-            aa.tickBreakingBlock(this.mob, this.dropBlockItems);
             return;
         }
 

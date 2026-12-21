@@ -171,7 +171,7 @@ public class RemoveCropGoal extends Goal {
 
         double distSq = this.mob.distanceToSqr(this.targetPos.getX() + 0.5, this.targetPos.getY() + 0.5, this.targetPos.getZ() + 0.5);
 
-        if (distSq <= 4.0) {
+        if (distSq <= 4.0 && this.mob.getNavigation().isDone()) {
             this.mob.getNavigation().stop();
             this.mob.getLookControl().setLookAt(this.targetPos.getX() + 0.5, this.targetPos.getY() + 0.5, this.targetPos.getZ() + 0.5, 10.0F, 30.0F);
 
