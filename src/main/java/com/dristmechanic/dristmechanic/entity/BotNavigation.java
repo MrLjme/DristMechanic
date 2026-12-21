@@ -1,8 +1,5 @@
 package com.dristmechanic.dristmechanic.entity;
 
-import com.mojang.logging.LogUtils;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.particles.BlockParticleOption;
@@ -17,7 +14,6 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -33,31 +29,20 @@ import net.minecraft.world.level.pathfinder.WalkNodeEvaluator;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
-import org.slf4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-/**
- * Кастомная навигация с A* и ломанием блоков.
- *
- * ВАЖНО про интеграцию: goal'ы (SmartMeleeAttackGoal / RemoveCropGoal) сами владеют
- * "ломанием" через AnimatedAttacker и при getBreakingBlock()!=null вызывают stop().
- * Поэтому навигация НЕ выставляет aa.setBreakingBlock(...) и на время своего ломания
- * сбрасывает aa stuck-детектор, иначе goal'ы сбрасывали бы ломание каждый тик.
- */
 public class BotNavigation extends PathNavigation {
 
-    private static final Logger LOGGER = LogUtils.getLogger();
-    private static final boolean DEBUG = false; // включай только для отладки
+    private static final boolean DEBUG = true; // <-- поставь false, когда всё заработает
 
     private static final double MINING_SPEED = 1.0;
     private static final double BREAK_REACH = 4.5;
@@ -66,43 +51,13 @@ public class BotNavigation extends PathNavigation {
     private static final int NODES_PER_TICK = 6000;
     private static final long NANOS_PER_TICK = 2_000_000L;
     private static final int BREAK_TICK_COST = 2;
-    private static final int MAX_BREAK_TICKS = 100;      // не ломаем то, что дольше ~5 секунд
-    private static final int MAX_PARTIAL_RETRIES = 3;    // защита от цикла частичных путей
-    private static final int MAX_STUCK_RECOMPUTES = 4;   // эскалация застревания в недостижимость
-    private static final int UNREACHABLE_COOLDOWN = 100;
 
-    // Бюджет на тик — отдельно на каждый Level (клиент/сервер/измерения не мешают друг другу).
-    private static final Map<Level, Budget> BUDGETS = new WeakHashMap<>();
-
-    private static final class Budget {
-        long tick = Long.MIN_VALUE;
-        int nodes;
-        long nanos;
-
-        static Budget of(Level level) {
-            Budget b;
-            synchronized (BUDGETS) {
-                b = BUDGETS.computeIfAbsent(level, k -> new Budget());
-            }
-            long t = level.getGameTime();
-            if (t != b.tick) {
-                b.tick = t;
-                b.nodes = 0;
-                b.nanos = 0;
-            }
-            return b;
-        }
-
-        boolean has() {
-            return nodes < NODES_PER_TICK && nanos < NANOS_PER_TICK;
-        }
-
-        boolean use(int n, long ns) {
-            nodes += n;
-            nanos += ns;
-            return nodes <= NODES_PER_TICK && nanos <= NANOS_PER_TICK;
-        }
-    }
+    private static long bTick = Long.MIN_VALUE;
+    private static int bNodes;
+    private static long bNanos;
+    private static void bReset(Level l) { long t = l.getGameTime(); if (t != bTick) { bTick = t; bNodes = 0; bNanos = 0; } }
+    private static boolean bHas(Level l) { bReset(l); return bNodes < NODES_PER_TICK && bNanos < NANOS_PER_TICK; }
+    private static boolean bUse(Level l, int n, long ns) { bReset(l); bNodes += n; bNanos += ns; return bNodes <= NODES_PER_TICK && bNanos <= NANOS_PER_TICK; }
 
     private List<Step> steps;
     private int stepIndex;
@@ -117,15 +72,12 @@ public class BotNavigation extends PathNavigation {
     private BlockPos failedGoal;
     private Vec3 lastPos = Vec3.ZERO;
     private int stuck;
-    private int stuckRecomputes;
     private long lastTrack;
     private BlockPos breakPos;
     private int breakTicks;
     private int breakTotal;
     private int breakExpected;
     private int lastStage = -1;
-    private int partialRetries;
-    private BlockPos lastPartialEnd;
 
     public BotNavigation(Mob mob, Level level) {
         super(mob, level);
@@ -135,11 +87,9 @@ public class BotNavigation extends PathNavigation {
     @Override
     protected PathFinder createPathFinder(int n) {
         this.nodeEvaluator = new WalkNodeEvaluator();
-        return new PathFinder(this.nodeEvaluator, Math.max(1, n));
+        return new PathFinder(this.nodeEvaluator, 1);
     }
 
-    // Кастомный планировщик сам корректирует стартовую Y (±2), поэтому пересчёт
-    // разрешён и в воздухе/воде. Ванильный hasDelayedRecomputation нам не нужен.
     @Override protected boolean canUpdatePath() { return true; }
     @Override protected Vec3 getTempMobPos() { return this.mob.position(); }
     @Override protected void trimPath() { }
@@ -194,7 +144,7 @@ public class BotNavigation extends PathNavigation {
     @Override protected Path createPath(Set<BlockPos> t, int r, boolean up, int acc) { return createPath(t, acc); }
     @Override protected Path createPath(Set<BlockPos> t, int r, boolean up, int acc, float fr) { return createPath(t, acc); }
 
-    @Override public void recomputePath() { if (goal != null) requestRecompute(0, true); }
+    @Override public void recomputePath() { if (goal != null) requestRecompute(0); }
     @Override public BlockPos getTargetPos() { return goal; }
     @Override @Nullable public Path getPath() { return wrapped; }
     @Override public boolean isDone() { return steps == null && !queued && breakPos == null; }
@@ -203,23 +153,20 @@ public class BotNavigation extends PathNavigation {
 
     @Override
     public boolean isStableDestination(BlockPos p) {
-        BlockPos below = p.below();
-        BlockState support = level.getBlockState(below);
-        if (support.isAir() || support.getCollisionShape(level, below).max(Direction.Axis.Y) < 0.45) return false;
-        // сама клетка цели должна быть проходимой (или водой)
-        return level.getBlockState(p).getCollisionShape(level, p).isEmpty();
+        BlockPos b = p.below();
+        BlockState s = level.getBlockState(b);
+        return !s.isAir() && s.getCollisionShape(level, b).max(Direction.Axis.Y) >= 0.45;
     }
 
     @Override
     public boolean shouldRecomputePath(BlockPos p) {
-        if (breakPos != null && breakPos.distSqr(p) <= 2) { requestRecompute(1, false); return true; }
         if (steps == null) return false;
         for (int i = stepIndex; i < steps.size(); i++) {
             Step s = steps.get(i);
-            if (s.pos.distSqr(p) <= 4 || s.pos.below().distSqr(p) <= 2) { requestRecompute(1, false); return true; }
+            if (s.pos.distSqr(p) <= 4) { requestRecompute(1); return true; }
             if (s.breaks != null) {
                 for (BlockPos b : s.breaks) {
-                    if (b.distSqr(p) <= 2) { requestRecompute(1, false); return true; }
+                    if (b.distSqr(p) <= 2) { requestRecompute(1); return true; }
                 }
             }
         }
@@ -232,30 +179,22 @@ public class BotNavigation extends PathNavigation {
         steps = null;
         wrapped = null;
         this.path = null;
-        stepIndex = 0;
         goal = null;
         tracked = null;
         queued = false;
-        computeAt = 0;
         fails = 0;
         stuck = 0;
-        stuckRecomputes = 0;
-        partialRetries = 0;
-        lastPartialEnd = null;
-        breakTicks = 0;
-        breakTotal = 0;
-        lastTrack = 0;
         hold();
-        // unreachableUntil/failedGoal намеренно сохраняются: кулдаун на заведомо
-        // недостижимую цель переживает stop(), чтобы не спамить пересчётом.
     }
 
     private boolean setTarget(BlockPos p, LivingEntity e, int acc, double s) {
-        this.speedModifier = Math.max(0.0, s);
+        this.speedModifier = s;
         if (p == null) { stop(); return false; }
+        if (DEBUG && mob.tickCount % 10 == 0) {
+            System.out.println("[BotNav] setTarget " + mob.getName().getString() + " -> " + p + " speed=" + s);
+        }
         long now = level.getGameTime();
-        int a = Math.max(0, acc);
-        boolean same = goal != null && goal.distSqr(p) <= 2 && this.accuracy == a;
+        boolean same = goal != null && goal.distSqr(p) <= 2 && this.accuracy == Math.max(0, acc);
         if (same && steps != null && !queued && now >= unreachableUntil) {
             tracked = e;
             return true;
@@ -265,49 +204,20 @@ public class BotNavigation extends PathNavigation {
             return false;
         }
         stopMining();
-        // Сбрасываем старый путь, чтобы моб не шёл к прежней цели, пока считается новая.
-        steps = null;
-        wrapped = null;
-        this.path = null;
-        stepIndex = 0;
         goal = p.immutable();
         tracked = e;
-        accuracy = a;
+        accuracy = Math.max(0, acc);
         fails = 0;
-        partialRetries = 0;
-        lastPartialEnd = null;
-        stuck = 0;
-        stuckRecomputes = 0;
-        lastPos = mob.position();
-        lastTrack = now;
         queued = true;
         computeAt = now;
         compute();
         return true;
     }
 
-    private void requestRecompute(int delay, boolean keepPath) {
+    private void requestRecompute(int delay) {
         stopMining();
-        if (!keepPath) {
-            steps = null;
-            wrapped = null;
-            this.path = null;
-            stepIndex = 0;
-        }
         queued = true;
         computeAt = level.getGameTime() + delay;
-    }
-
-    private void markUnreachable(long now) {
-        unreachableUntil = now + UNREACHABLE_COOLDOWN;
-        failedGoal = goal;
-        queued = false;
-        steps = null;
-        wrapped = null;
-        this.path = null;
-        stepIndex = 0;
-        partialRetries = 0;
-        lastPartialEnd = null;
     }
 
     private boolean compute() {
@@ -317,33 +227,27 @@ public class BotNavigation extends PathNavigation {
             queued = false;
             return false;
         }
-        Budget budget = Budget.of(level);
-        if (!budget.has()) {
+        if (!bHas(level)) {
             computeAt = now + 1;
             return false;
         }
         Plan plan = new Planner(mob, level, mob.isAggressive()).find(mob.blockPosition(), goal, accuracy);
         if (DEBUG) {
-            LOGGER.debug("[BotNav] compute {} goal={} -> {}", mob.getName().getString(), goal,
-                    plan == null ? "NULL" : plan.steps.size() + " steps reached=" + plan.reached);
+            System.out.println("[BotNav] compute " + mob.getName().getString() + " goal=" + goal
+                    + " -> " + (plan == null ? "NULL" : plan.steps.size() + " steps reached=" + plan.reached));
         }
-        if (plan == null || (!plan.reached && plan.steps.isEmpty())) {
-            steps = null; wrapped = null; this.path = null; stepIndex = 0;
-            if (++fails >= 3) markUnreachable(now);
-            else computeAt = now + 20;
-            return false;
-        }
-        if (!plan.reached) {
-            BlockPos end = plan.steps.get(plan.steps.size() - 1).pos;
-            if (end.equals(lastPartialEnd)) {
-                if (++partialRetries >= MAX_PARTIAL_RETRIES) { markUnreachable(now); return false; }
+        if (plan == null) {
+            if (++fails >= 3) {
+                unreachableUntil = now + 100;
+                failedGoal = goal;
+                queued = false;
+                steps = null;
+                wrapped = null;
+                this.path = null;
             } else {
-                partialRetries = 0;
-                lastPartialEnd = end;
+                computeAt = now + 20;
             }
-        } else {
-            partialRetries = 0;
-            lastPartialEnd = null;
+            return false;
         }
         fails = 0;
         steps = plan.steps;
@@ -352,7 +256,6 @@ public class BotNavigation extends PathNavigation {
         this.path = wrapped;
         queued = false;
         stuck = 0;
-        stuckRecomputes = 0;
         lastPos = mob.position();
         return true;
     }
@@ -374,17 +277,13 @@ public class BotNavigation extends PathNavigation {
     @Override
     public void tick() {
         this.tick++;
-        if (level.isClientSide || mob.isRemoved() || mob.isDeadOrDying() || mob.isPassenger()) {
-            stop();
-            return;
-        }
+        if (mob.isRemoved() || mob.isDeadOrDying()) { stop(); return; }
         long now = level.getGameTime();
 
         if (breakPos != null) {
             hold();
             tickMining();
-            if (breakPos != null) return;   // ещё ломаем
-            if (steps == null) return;
+            if (breakPos != null || steps == null) return;
         }
 
         if (queued && now >= computeAt && !compute()) return;
@@ -394,18 +293,20 @@ public class BotNavigation extends PathNavigation {
             if (!tracked.isAlive()) { stop(); return; }
             BlockPos ep = tracked.blockPosition();
             if (goal == null || ep.distSqr(goal) > 4) {
-                boolean need = steps == null || wrapped == null || !wrapped.canReach()
-                        || ep.distSqr(wrapped.getTarget()) > 4;
+                boolean need = steps == null || wrapped == null || !wrapped.canReach() || ep.distSqr(wrapped.getTarget()) > 4;
                 goal = ep;
-                if (need) requestRecompute(0, true);
+                if (need) requestRecompute(0);
             }
         }
 
         List<Step> path = this.steps;
         if (DEBUG && mob.tickCount % 20 == 0) {
-            LOGGER.debug("[BotNav] tick {} steps={} idx={} break={} queued={} goal={} pos={}",
-                    mob.getName().getString(), path == null ? -1 : path.size(), stepIndex,
-                    breakPos, queued, goal, mob.blockPosition());
+            System.out.println("[BotNav] tick " + mob.getName().getString()
+                    + " steps=" + (path == null ? -1 : path.size())
+                    + " idx=" + stepIndex + " break=" + breakPos
+                    + " queued=" + queued + " goal=" + goal
+                    + " aggr=" + mob.isAggressive() + " speed=" + speedModifier
+                    + " pos=" + mob.blockPosition());
         }
         if (path == null) return;
 
@@ -420,13 +321,13 @@ public class BotNavigation extends PathNavigation {
                     if (canBreak(level, bp, st, level::getBlockState)) { toBreak = bp; break; }
                     if (!st.getCollisionShape(level, bp).isEmpty()) { blocked = true; break; }
                 }
-                if (blocked) { requestRecompute(1, false); return; }
+                if (blocked) { requestRecompute(1); return; }
                 if (toBreak != null) {
                     if (mob.getEyePosition().distanceTo(Vec3.atCenterOf(toBreak)) <= BREAK_REACH) {
                         startMining(toBreak);
                         return;
                     }
-                    requestRecompute(1, false);
+                    requestRecompute(1);
                     return;
                 }
                 s.breaks = null;
@@ -441,7 +342,7 @@ public class BotNavigation extends PathNavigation {
                 continue;
             }
             mob.getMoveControl().setWantedPosition(t.x, s.pos.getY(), t.z, speedModifier);
-            if (s.ascend && mob.onGround() && mob.maxUpStep() < 1.0F && h2 < 0.64) {
+            if (s.ascend && mob.onGround() && mob.maxUpStep() < 1.0 && h2 < 0.64) {
                 mob.getJumpControl().jump();
             }
             break;
@@ -452,12 +353,11 @@ public class BotNavigation extends PathNavigation {
             this.steps = null;
             wrapped = null;
             this.path = null;
-            stepIndex = 0;
             if (!reached && goal != null) {
-                requestRecompute(5, false);
+                requestRecompute(5);
             } else if (tracked != null && goal != null && tracked.blockPosition().distSqr(goal) > 4) {
                 goal = tracked.blockPosition();
-                requestRecompute(0, false);
+                requestRecompute(0);
             }
         }
 
@@ -468,11 +368,9 @@ public class BotNavigation extends PathNavigation {
                 stuck = 0;
             } else {
                 stuck += mob.horizontalCollision ? 3 : 1;
-                if (stuck > 20 && mob.onGround()) mob.getJumpControl().jump();
                 if (stuck > 30) {
                     stuck = 0;
-                    if (++stuckRecomputes >= MAX_STUCK_RECOMPUTES) markUnreachable(now);
-                    else requestRecompute(2, false);
+                    requestRecompute(2);
                 }
             }
         }
@@ -491,12 +389,11 @@ public class BotNavigation extends PathNavigation {
         breakTicks = 0;
         breakTotal = 0;
         lastStage = -1;
-        breakExpected = Math.max(1, expectedTicks(mob, level.getBlockState(pos), pos));
+        breakExpected = expectedTicks(mob, level.getBlockState(pos), pos);
         if (mob instanceof AnimatedAttacker aa) {
-            // НЕ выставляем breakingBlock — им владеют goal'ы, иначе они сбросят нас через stop().
+            aa.setBreakingBlock(breakPos);
             aa.setAttackTicks(0);
             aa.setAttackingState(true);
-            aa.resetStuckDetection();
         }
         mob.swing(InteractionHand.MAIN_HAND);
     }
@@ -506,46 +403,41 @@ public class BotNavigation extends PathNavigation {
         breakPos = null;
         lastStage = -1;
         if (mob instanceof AnimatedAttacker aa) {
+            aa.setBreakingBlock(null);
             aa.setAttackingState(false);
-            // breakingBlock не трогаем — им владеют goal'ы.
         }
     }
 
     private void tickMining() {
-        if (level.isClientSide) { stopMining(); return; }
         BlockState st = level.getBlockState(breakPos);
         if (st.isAir()) { stopMining(); return; }
         if (!canBreak(level, breakPos, st, level::getBlockState)
                 || mob.getEyePosition().distanceTo(Vec3.atCenterOf(breakPos)) > BREAK_REACH) {
             stopMining();
-            requestRecompute(2, false);
+            requestRecompute(2);
             return;
         }
-        if (++breakTotal > breakExpected * 2L + 60) {
+        if (++breakTotal > breakExpected * 2 + 60) {
             stopMining();
-            requestRecompute(2, false);
+            requestRecompute(2);
             return;
         }
 
-        // Пока мы ломаем, моб стоит на месте — не даём goal'ам решить, что он застрял.
+        Vec3 c = Vec3.atCenterOf(breakPos);
+        mob.getLookControl().setLookAt(c.x, c.y, c.z, 45F, 45F);
         if (mob instanceof AnimatedAttacker aa) {
-            aa.setStuckTicks(0);
-            aa.setLastPos(mob.position());
             int len = Math.max(2, aa.getAttackAnimationLength());
             if (breakTotal % len == len - 1) aa.setAttackingState(false);
             else if (!aa.isAttackingState()) aa.setAttackingState(true);
             aa.setAttackTicks(breakTicks);
         }
-
-        Vec3 c = Vec3.atCenterOf(breakPos);
-        mob.getLookControl().setLookAt(c.x, c.y, c.z, 45F, 45F);
         Vec3 view = mob.getViewVector(1F);
-        Vec3 to = c.subtract(mob.getEyePosition());
-        if (to.lengthSqr() > 1.0E-6 && view.dot(to.normalize()) < 0.9063) return;
+        Vec3 to = c.subtract(mob.getEyePosition()).normalize();
+        if (view.dot(to) < 0.9063) return;
 
         breakTicks++;
         if (breakTicks % 6 == 1) mob.swing(InteractionHand.MAIN_HAND);
-        int stage = Mth.clamp(breakTicks * 10 / breakExpected, 0, 9);
+        int stage = Math.min(9, breakTicks * 10 / breakExpected);
         if (stage != lastStage) {
             level.destroyBlockProgress(mob.getId(), breakPos, stage);
             lastStage = stage;
@@ -568,15 +460,13 @@ public class BotNavigation extends PathNavigation {
     static boolean canBreak(Level level, BlockPos pos, BlockState st, Function<BlockPos, BlockState> get) {
         if (st.isAir() || !st.getFluidState().isEmpty()) return false;
         if (st.getDestroySpeed(level, pos) < 0) return false;
-        if (!level.getWorldBorder().isWithinBounds(pos)) return false;
         Block b = st.getBlock();
         if (b == Blocks.OBSIDIAN || b == Blocks.CRYING_OBSIDIAN || b == Blocks.REINFORCED_DEEPSLATE) return false;
         BlockState above = get.apply(pos.above());
-        // Любая жидкость сверху/сбоку = риск затопить тоннель и утопить моба.
-        if (above == null || above.getBlock() instanceof FallingBlock || !above.getFluidState().isEmpty()) return false;
+        if (above == null || above.getBlock() instanceof FallingBlock || above.getFluidState().is(FluidTags.LAVA)) return false;
         for (Direction d : Direction.Plane.HORIZONTAL) {
             BlockState s = get.apply(pos.relative(d));
-            if (s == null || !s.getFluidState().isEmpty()) return false;
+            if (s == null || s.getFluidState().is(FluidTags.LAVA)) return false;
         }
         return true;
     }
@@ -585,15 +475,8 @@ public class BotNavigation extends PathNavigation {
         float h = st.getDestroySpeed(mob.level(), pos);
         if (h < 0) return Integer.MAX_VALUE;
         if (h == 0) return 1;
-        float speed = (float) MINING_SPEED;
-        ItemStack tool = mob.getMainHandItem();
-        if (!tool.isEmpty()) {
-            float ts = tool.getDestroySpeed(st);
-            if (ts > 1.0F) speed *= ts;
-        }
         int div = st.requiresCorrectToolForDrops() ? 100 : 30;
-        long ticks = (long) Math.ceil(h * div / speed);
-        return (int) Mth.clamp(ticks, 1L, (long) Integer.MAX_VALUE);
+        return Math.max(1, (int) Math.ceil(h * div / MINING_SPEED));
     }
 
     private static final class Step {
@@ -617,12 +500,12 @@ public class BotNavigation extends PathNavigation {
         private final double maxRise;
         private final boolean single;
         private final int[] colX, colZ;
-        private final Long2ObjectOpenHashMap<Col> cache = new Long2ObjectOpenHashMap<>(2048);
+        private final HashMap<Long, Col> cache = new HashMap<>(2048);
         private final BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
         private BlockPos goalRef;
         private int accuracy;
         private PriorityQueue<N> open;
-        private Long2IntOpenHashMap best;
+        private HashMap<Long, Integer> best;
         private N bestPart;
 
         private static final class Col {
@@ -678,12 +561,10 @@ public class BotNavigation extends PathNavigation {
             for (int d : new int[]{0, 1, -1, 2, -2}) {
                 if (stand(sx, sy + d, sz, null) >= 0) { sy += d; break; }
             }
+            if (DEBUG) System.out.println("[BotNav] find start=(" + sx + "," + sy + "," + sz + ") stand=" + stand(sx, sy, sz, null) + " allowBreak=" + allowBreak);
             if (goalTest(sx, sy, sz)) return new Plan(new ArrayList<>(), true);
-            Budget budget = Budget.of(level);
-            if (!budget.has()) return null;
             open = new PriorityQueue<>((a, b) -> Integer.compare(a.f, b.f));
-            best = new Long2IntOpenHashMap(1024);
-            best.defaultReturnValue(Integer.MAX_VALUE);
+            best = new HashMap<>(1024);
             N s = new N(sx, sy, sz, null);
             s.g = 0;
             s.h = h(sx, sy, sz);
@@ -696,16 +577,18 @@ public class BotNavigation extends PathNavigation {
             long slice = System.nanoTime();
             while (!open.isEmpty() && exp < MAX_NODES) {
                 N u = open.poll();
-                if (u.g > best.get(u.key)) continue;
+                Integer bg = best.get(u.key);
+                if (bg != null && u.g > bg) continue;
                 if (goalTest(u.x, u.y, u.z)) return new Plan(build(u), true);
                 exp++;
                 if ((exp & 31) == 0) {
                     long now = System.nanoTime();
-                    boolean ok = budget.use(32, now - slice);
+                    boolean ok = bUse(level, 32, now - slice);
                     slice = now;
                     if (!ok) break;
                 }
                 expand(u);
+                if (DEBUG && exp == 1) System.out.println("[BotNav] firstExpand open=" + open.size() + " bestPartH=" + bestPart.h + " startH=" + startH);
             }
             if (bestPart != s && bestPart.h < startH) return new Plan(build(bestPart), false);
             return null;
@@ -751,8 +634,7 @@ public class BotNavigation extends PathNavigation {
             List<BlockPos> br = allowBreak ? new ArrayList<>(2) : null;
             int water = stand(nx, ny, nz, br);
             if (water < 0) return;
-            // Любое падение (включая на 1 блок): колонна над точкой приземления свободна.
-            if (ny < u.y) {
+            if (ny < u.y - 1) {
                 if (br != null && !br.isEmpty()) return;
                 if (!clear(nx, ny + layers, nz, u.y + layers - 1)) return;
             }
@@ -786,7 +668,8 @@ public class BotNavigation extends PathNavigation {
         private void relax(N u, int x, int y, int z, int cost, List<BlockPos> br, boolean asc) {
             long key = BlockPos.asLong(x, y, z);
             int g = u.g + cost;
-            if (g >= best.get(key)) return;
+            Integer old = best.get(key);
+            if (old != null && g >= old) return;
             best.put(key, g);
             N n = new N(x, y, z, u);
             n.g = g;
@@ -798,11 +681,10 @@ public class BotNavigation extends PathNavigation {
             if (n.h < bestPart.h || (n.h == bestPart.h && n.g > bestPart.g)) bestPart = n;
         }
 
-        // Строим ВСЮ цепочку от старта к цели (без обрезки со стороны цели).
         private List<Step> build(N u) {
             ArrayList<Step> out = new ArrayList<>();
             N c = u;
-            while (c != null && c.parent != null) {
+            while (c != null && c.parent != null && out.size() < 512) {
                 out.add(new Step(BlockPos.of(c.key), c.breaks, c.ascend));
                 c = c.parent;
             }
@@ -816,17 +698,13 @@ public class BotNavigation extends PathNavigation {
                     && Math.abs(y - goalRef.getY()) <= 1;
         }
 
-        // Эвристика допустима: goalTest принимает |dy|<=1, поэтому вертикаль считаем
-        // только сверх этой полосы.
         private int h(int x, int y, int z) {
             int dx = Math.abs(x - goalRef.getX());
             int dz = Math.abs(z - goalRef.getZ());
-            int ady = Math.max(0, Math.abs(y - goalRef.getY()) - 1);
-            int vert = y > goalRef.getY() ? ady * (WALK + ASCEND) : ady * FALLB;
-            return max(dx, dz) * WALK + Math.min(dx, dz) * (DIAG - WALK) + vert;
+            int dy = y - goalRef.getY();
+            return Math.max(dx, dz) * WALK + Math.min(dx, dz) * (DIAG - WALK)
+                    + (dy > 0 ? dy * (WALK + ASCEND) : -dy * FALLB);
         }
-
-        private static int max(int a, int b) { return Math.max(a, b); }
 
         private Col col(int x, int y, int z) {
             mut.set(x, y, z);
@@ -885,7 +763,6 @@ public class BotNavigation extends PathNavigation {
                 BlockPos p = new BlockPos(x, y, z);
                 c.breakable = canBreak(level, p, c.state, this::stateAt);
                 c.ticks = c.breakable ? expectedTicks(mob, c.state, p) : 0;
-                if (c.ticks > MAX_BREAK_TICKS) c.breakable = false; // не ломаем слишком долго
             }
             return c.breakable;
         }
