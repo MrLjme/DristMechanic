@@ -26,6 +26,7 @@ import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.level.pathfinder.PathFinder;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.level.pathfinder.WalkNodeEvaluator;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
@@ -49,6 +50,17 @@ import java.util.stream.Stream;
  * КРАШ-ФИКС: level.destroyBlock синхронно зовёт ServerLevel.sendBlockUpdated ->
  * shouldRecomputePath -> requestRecompute -> stopMining -> mineQueue=null, затем advanceMine
  * читал null. Флаг breakingOwnBlock запрещает повторный вход + null-страховки.
+ *
+ * ВЗГЛЯД (переписано): ванильный LookControl не годится для копания, потому что:
+ *  - Mob.serverAiStep тикает navigation.tick() РАНЬШЕ lookControl.tick(), т.е. LookControl
+ *    перетирает поворот, выставленный навигацией;
+ *  - LookControl.resetXRotOnTick() по умолчанию true: каждый тик pitch сбрасывается в 0 и
+ *    доворачивается не более чем на xMaxRotAngle => угол НЕ накапливается выше лимита.
+ *    Для блока под ногами (pitch ~90) взгляд застревает на ~45 и гейт dot никогда не проходит;
+ *  - clampHeadYaw() режет yaw головы до bodyYaw +/- getMaxHeadYRot() (75), пока навигация не idle.
+ * Поэтому во время копания навигация САМА ведёт сглаженный взгляд с полным диапазоном pitch,
+ * доворачивает корпус к цели и скармливает LookControl ту же сглаженную точку с лимитами 360,
+ * чтобы тот воспроизводил наш угол, а не сбрасывал его. Остальная логика пути не тронута.
  */
 public class BotNavigation extends PathNavigation {
 
@@ -64,6 +76,11 @@ public class BotNavigation extends PathNavigation {
     private static final int NODES_PER_TICK = 5000;
     private static final long NANOS_PER_TICK = 1_500_000L;
     private static final int PATH_CAP = 512;
+
+    // Параметры взгляда при копании: скорость доворота (град/тик) и порог выравнивания.
+    private static final float AIM_YAW_SPEED = 45.0F;
+    private static final float AIM_PITCH_SPEED = 45.0F;
+    private static final double AIM_DOT = 0.9063; // cos(25 град) - ждём, пока взгляд войдёт в конус
 
     private static long bTick = Long.MIN_VALUE;
     private static int bNodes;
@@ -92,6 +109,11 @@ public class BotNavigation extends PathNavigation {
     private int mineExpected;
     private int lastStage = -1;
     private boolean breakingOwnBlock;
+
+    // Сглаженный взгляд, которым навигация управляет напрямую во время копания.
+    private float aimYaw;
+    private float aimPitch;
+    private boolean aimInit;
 
     private int stepTicks;
     private Vec3 lastPos = Vec3.ZERO;
@@ -210,6 +232,7 @@ public class BotNavigation extends PathNavigation {
         unsticks = 0;
         strafeTicks = 0;
         breakingOwnBlock = false;
+        aimInit = false;
         hold();
     }
 
@@ -436,6 +459,57 @@ public class BotNavigation extends PathNavigation {
         mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0);
     }
 
+    // ============================ ВЗГЛЯД ============================
+
+    /** Точка прицеливания: центр формы коллизии блока (для неполных блоков - их реальный центр). */
+    private Vec3 aimPoint(BlockPos bp) {
+        VoxelShape sh = level.getBlockState(bp).getCollisionShape(level, bp);
+        if (sh.isEmpty()) return Vec3.atCenterOf(bp);
+        AABB b = sh.bounds();
+        return new Vec3(bp.getX() + (b.minX + b.maxX) * 0.5,
+                bp.getY() + (b.minY + b.maxY) * 0.5,
+                bp.getZ() + (b.minZ + b.maxZ) * 0.5);
+    }
+
+    private static float stepAngle(float cur, float target, float max) {
+        return cur + Mth.clamp(Mth.wrapDegrees(target - cur), -max, max);
+    }
+
+    /**
+     * Наводит взгляд на блок: полный диапазон pitch, сглаженный доворот, корпус к цели.
+     * LookControl тикает после навигации и иначе сбрасывает pitch (resetXRotOnTick) и режет
+     * yaw головы, поэтому скармливаем ему ту же сглаженную точку с лимитами 360 - он
+     * воспроизводит наш угол, а не сбрасывает его.
+     */
+    private void aimAt(BlockPos bp) {
+        Vec3 eye = mob.getEyePosition();
+        Vec3 aim = aimPoint(bp);
+        double dx = aim.x - eye.x, dy = aim.y - eye.y, dz = aim.z - eye.z;
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+        float wantYaw = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0F;
+        float wantPitch = (float) (-(Math.atan2(dy, horiz) * (180.0 / Math.PI)));
+
+        if (!aimInit) { aimYaw = mob.getYRot(); aimPitch = mob.getXRot(); aimInit = true; }
+        aimYaw = stepAngle(aimYaw, wantYaw, AIM_YAW_SPEED);
+        aimPitch = Mth.clamp(aimPitch + Mth.clamp(wantPitch - aimPitch, -AIM_PITCH_SPEED, AIM_PITCH_SPEED), -89.9F, 89.9F);
+
+        // Полный контроль поворота: голова, корпус и "взгляд" (yRot) - на цель.
+        mob.setYRot(aimYaw);
+        mob.setYHeadRot(aimYaw);
+        mob.setXRot(aimPitch);
+        mob.yBodyRot = aimYaw; // корпус к цели, чтобы clamp головы +/-75 не резал yaw
+
+        // Точка вдоль нашего сглаженного взгляда: LookControl вычислит из неё ровно наш угол.
+        double d = Math.max(1.0, eye.distanceTo(aim));
+        double yr = Math.toRadians(aimYaw), pr = Math.toRadians(aimPitch);
+        double fx = -Math.sin(yr) * Math.cos(pr);
+        double fy = -Math.sin(pr);
+        double fz = Math.cos(yr) * Math.cos(pr);
+        mob.getLookControl().setLookAt(eye.x + fx * d, eye.y + fy * d, eye.z + fz * d, 360.0F, 360.0F);
+    }
+
+    // ============================ КОПАНИЕ ============================
+
     private void startMining(BlockPos[] queue, BlockPos first) {
         hold();
         mineQueue = queue;
@@ -444,6 +518,7 @@ public class BotNavigation extends PathNavigation {
         mineTicks = 0;
         mineTotal = 0;
         lastStage = -1;
+        aimInit = false; // взгляд стартует от текущего поворота и плавно доворачивает
         mineExpected = expectedTicks(mob, level.getBlockState(first), first);
         if (mob instanceof AnimatedAttacker aa) {
             aa.setBreakingBlock(first);
@@ -458,6 +533,7 @@ public class BotNavigation extends PathNavigation {
         level.destroyBlockProgress(mob.getId(), mineQueue[mineIndex], -1);
         mineQueue = null;
         lastStage = -1;
+        aimInit = false;
         if (mob instanceof AnimatedAttacker aa) {
             aa.setBreakingBlock(null);
             aa.setAttackingState(false);
@@ -467,6 +543,7 @@ public class BotNavigation extends PathNavigation {
     private void finishMining() {
         mineQueue = null;
         lastStage = -1;
+        aimInit = false;
         if (mob instanceof AnimatedAttacker aa) {
             aa.setBreakingBlock(null);
             aa.setAttackingState(false);
@@ -485,6 +562,7 @@ public class BotNavigation extends PathNavigation {
         mineTicks = 0;
         mineTotal = 0;
         lastStage = -1;
+        aimInit = false;
         BlockPos nx = mineQueue[mineIndex];
         mineExpected = expectedTicks(mob, level.getBlockState(nx), nx);
         if (mob instanceof AnimatedAttacker aa) {
@@ -519,7 +597,7 @@ public class BotNavigation extends PathNavigation {
         }
 
         Vec3 c = Vec3.atCenterOf(bp);
-        mob.getLookControl().setLookAt(c.x, c.y, c.z, 45F, 45F);
+        aimAt(bp); // <-- переписанный взгляд: полный диапазон, сглаживание, корпус к цели
         if (mob instanceof AnimatedAttacker aa) {
             int len = Math.max(2, aa.getAttackAnimationLength());
             if (mineTotal % len == len - 1) aa.setAttackingState(false);
@@ -527,8 +605,8 @@ public class BotNavigation extends PathNavigation {
             aa.setAttackTicks(mineTicks);
         }
         Vec3 view = mob.getViewVector(1F);
-        Vec3 to = c.subtract(mob.getEyePosition()).normalize();
-        if (view.dot(to) < 0.9063) return; // ждём поворота
+        Vec3 to = aimPoint(bp).subtract(mob.getEyePosition()).normalize();
+        if (view.dot(to) < AIM_DOT) return; // ждём, пока взгляд войдёт в конус
 
         mineTicks++;
         if (mineTicks % 6 == 1) mob.swing(InteractionHand.MAIN_HAND);
