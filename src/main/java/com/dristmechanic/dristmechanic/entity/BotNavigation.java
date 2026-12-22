@@ -41,47 +41,58 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Навигация ботов: ломание блоков - ЧАСТЬ пути (Baritone-lite), не надстройка.
- * A* по клеткам "ног"; каждое движение несёт список блоков для слома и стоимость в тиках.
- * Исполнитель: сломать -> перейти -> сломать... Устойчивость: таймаут шага, чёрный список
- * клеток, физический выход из застревания, пересчёт при изменении мира, трекинг цели.
- * Поиск бюджетный (ноды+нс на тик, общие на всех ботов).
+ * Единая навигация ботов: движение, ломание блоков и наведение - один конвейер.
+ *
+ * ИДЕЯ:
+ *  - Планировщик (A*) считает каждый шаг в тиках: ходьба + ломание + вода. Ломание -
+ *    это ребро графа со своей ценой, поэтому бот сам выбирает "обойти или прокопать".
+ *  - Поиск ВОЗОБНОВЛЯЕМЫЙ: состояние (open/best/кэш клеток) живёт между тиками, общий
+ *    бюджет (ноды + наносекунды на тик на всех ботов) режет поиск на куски, ничего не
+ *    выбрасывается. Длинные пути считаются по кускам без пиков нагрузки. Если цель очень
+ *    далеко, путь строится сегментами (дошёл до края частичного пути -> пересчёт отсюда).
+ *  - Исполнитель и взгляд объединены: пока бот идёт, он заранее "косится" на блок, который
+ *    будет ломать на следующем шаге; когда блок в досягаемости - ломание начинается сразу
+ *    (взгляд уже почти наведён). Во время копания навигация сама ведёт сглаженный взгляд с
+ *    полным диапазоном pitch и доворачивает корпус, скармливая LookControl ту же точку.
+ *
+ * ПОЧЕМУ взглядом во время копания управляем мы, а не ванильный LookControl:
+ *  - Mob.serverAiStep тикает navigation.tick() РАНЬШЕ lookControl.tick();
+ *  - LookControl.resetXRotOnTick() сбрасывает pitch в 0 каждый тик (взгляд "в пол" не держится);
+ *  - clampHeadYaw() режет yaw головы до bodyYaw +/- getMaxHeadYRot().
+ *  Поэтому во время копания мы сами ставим голову/корпус/взгляд и кормим LookControl той же
+ *  сглаженной точкой с лимитами 360, чтобы он воспроизводил наш угол, а не сбрасывал его.
  *
  * КРАШ-ФИКС: level.destroyBlock синхронно зовёт ServerLevel.sendBlockUpdated ->
- * shouldRecomputePath -> requestRecompute -> stopMining -> mineQueue=null, затем advanceMine
- * читал null. Флаг breakingOwnBlock запрещает повторный вход + null-страховки.
- *
- * ВЗГЛЯД (переписано): ванильный LookControl не годится для копания, потому что:
- *  - Mob.serverAiStep тикает navigation.tick() РАНЬШЕ lookControl.tick(), т.е. LookControl
- *    перетирает поворот, выставленный навигацией;
- *  - LookControl.resetXRotOnTick() по умолчанию true: каждый тик pitch сбрасывается в 0 и
- *    доворачивается не более чем на xMaxRotAngle => угол НЕ накапливается выше лимита.
- *    Для блока под ногами (pitch ~90) взгляд застревает на ~45 и гейт dot никогда не проходит;
- *  - clampHeadYaw() режет yaw головы до bodyYaw +/- getMaxHeadYRot() (75), пока навигация не idle.
- * Поэтому во время копания навигация САМА ведёт сглаженный взгляд с полным диапазоном pitch,
- * доворачивает корпус к цели и скармливает LookControl ту же сглаженную точку с лимитами 360,
- * чтобы тот воспроизводил наш угол, а не сбрасывал его. Остальная логика пути не тронута.
+ * shouldRecomputePath -> recomputePath -> stopMining -> mineQueue=null. Флаг breakingOwnBlock
+ * запрещает повторный вход, плюс null-страховки в tickMining/advanceMine.
  */
 public class BotNavigation extends PathNavigation {
 
     private static final boolean DEBUG = false;
 
+    // Стоимость шагов (в "тиках" ходьбы). Подобрано под скорость ботов ~0.3-0.4.
     private static final int WALK = 10, DIAG = 14, ASCEND = 6, FALL_PER = 2, WATERC = 6;
     private static final int BREAK_FACTOR = 2, BREAK_PENALTY = 4;
     private static final double MINING_SPEED = 1.0;
     private static final double BREAK_REACH = 4.5;
     private static final int MAX_FALL = 3;
     private static final int STEP_TIMEOUT_SLACK = 100;
-    private static final int MAX_NODES = 2500;
-    private static final int NODES_PER_TICK = 5000;
-    private static final long NANOS_PER_TICK = 1_500_000L;
-    private static final int PATH_CAP = 512;
 
-    // Параметры взгляда при копании: скорость доворота (град/тик) и порог выравнивания.
+    // Поиск: большой лимит нод (длинные пути), но возобновляемый и бюджетный по времени.
+    private static final int MAX_NODES = 20000;
+    private static final int MAX_RADIUS = 110;             // сегмент длинного пути за один поиск
+    private static final int NODES_PER_TICK = 5000;        // общий бюджет нод на тик (все боты)
+    private static final long NANOS_PER_TICK = 1_500_000L; // общий бюджет времени на тик
+    private static final int PATH_CAP = 1024;
+    private static final int PROVISIONAL_AFTER = 3;        // через сколько тик начинаем идти по частичному пути
+    private static final int RECOMPUTE_WINDOW = 32;        // окно проверки изменений мира вдоль пути
+
+    // Наведение при копании: скорость доворота (град/тик) и конус выравнивания.
     private static final float AIM_YAW_SPEED = 45.0F;
     private static final float AIM_PITCH_SPEED = 45.0F;
-    private static final double AIM_DOT = 0.9063; // cos(25 град) - ждём, пока взгляд войдёт в конус
+    private static final double AIM_DOT = 0.9063; // cos(25 град)
 
+    // Общий бюджет поиска на тик (разделяется всеми экземплярами).
     private static long bTick = Long.MIN_VALUE;
     private static int bNodes;
     private static long bNanos;
@@ -97,7 +108,11 @@ public class BotNavigation extends PathNavigation {
     private int accuracy = 1;
     private boolean computing;
     private long computeAt;
+    private long computeStart;
+    private boolean provisionalInstalled;
+    private Planner planner;
     private int searchFails;
+    private long lastRecomputeReq = -100;
     private long cooldownUntil;
     private BlockPos cooldownGoal;
     private final HashMap<Long, Long> avoid = new HashMap<>();
@@ -136,6 +151,8 @@ public class BotNavigation extends PathNavigation {
     @Override protected boolean canUpdatePath() { return !mob.isPassenger(); }
     @Override protected Vec3 getTempMobPos() { return mob.position(); }
     @Override protected void trimPath() { }
+
+    // ============================ ВНЕШНИЙ API ============================
 
     @Override
     public boolean moveTo(double x, double y, double z, double s) {
@@ -206,7 +223,8 @@ public class BotNavigation extends PathNavigation {
     public boolean shouldRecomputePath(BlockPos p) {
         if (breakingOwnBlock) return false; // свой сломанный блок: не сбрасываем очередь
         if (plan == null) return false;
-        for (int i = planIndex; i < plan.size(); i++) {
+        int end = Math.min(plan.size(), planIndex + RECOMPUTE_WINDOW);
+        for (int i = planIndex; i < end; i++) {
             Move m = plan.get(i);
             if (m.to().distSqr(p) <= 4) { requestRecompute(1, true); return true; }
             if (m.breaks() != null) {
@@ -227,6 +245,8 @@ public class BotNavigation extends PathNavigation {
         goal = null;
         tracked = null;
         computing = false;
+        planner = null;
+        provisionalInstalled = false;
         searchFails = 0;
         stuckTicks = 0;
         unsticks = 0;
@@ -235,6 +255,8 @@ public class BotNavigation extends PathNavigation {
         aimInit = false;
         hold();
     }
+
+    // ============================ ПОСТАНОВКА ЦЕЛИ / ПЕРЕСЧЁТ ============================
 
     private boolean setTarget(BlockPos p, LivingEntity e, int acc, double s) {
         this.speedModifier = s;
@@ -258,63 +280,73 @@ public class BotNavigation extends PathNavigation {
         plan = null;
         wrapped = null;
         this.path = null;
+        planner = null;
+        provisionalInstalled = false;
         computing = true;
         computeAt = now;
-        compute(now);
+        computeStart = now;
+        stepSearch(now); // короткому пути хватает одного куска - готов сразу; длинный досчитается в tick
         return true;
     }
 
     private void requestRecompute(int delay, boolean keepPath) {
+        long now = level.getGameTime();
+        // Дебаунс: не сбрасываем уже идущий поиск чаще раза в 5 тиков (защита от ливлока в рейде).
+        if (keepPath && computing && planner != null && now - lastRecomputeReq < 5) return;
+        lastRecomputeReq = now;
         stopMining();
         computing = true;
-        computeAt = level.getGameTime() + delay;
+        planner = null;
+        provisionalInstalled = false;
+        computeAt = now + delay;
+        computeStart = now;
         if (!keepPath) { plan = null; wrapped = null; this.path = null; }
     }
 
-    private boolean compute(long now) {
-        if (goal == null) { computing = false; return false; }
-        if (now < cooldownUntil && goal.equals(cooldownGoal)) { computing = false; return false; }
-        if (!avoid.isEmpty()) avoid.values().removeIf(u -> u <= now);
-        if (!bHas(level)) { computeAt = now + 1; return false; }
-        boolean allowBreak = mob.isAggressive() || tracked != null;
-        Plan p = new Planner(mob, level, allowBreak, avoid, now).find(mob.blockPosition(), goal, accuracy);
-        if (DEBUG) System.out.println("[BotNav] compute " + mob.getName().getString() + " goal=" + goal
-                + " -> " + (p == null ? "NULL" : p.moves().size() + " reached=" + p.reached()));
-        if (p == null || (!p.reached() && p.moves().isEmpty())) {
-            if (++searchFails >= 3) {
-                cooldownUntil = now + 100;
-                cooldownGoal = goal;
-                computing = false;
-                plan = null; wrapped = null; this.path = null;
-            } else {
-                computeAt = now + 15;
-            }
-            return false;
-        }
-        searchFails = 0;
-        plan = p.moves();
-        planIndex = 0;
-        wrapped = wrap(p);
+    /**
+     * Установка готового (или частичного) пути с мягким переподключением, если бот уже на нём.
+     * Возвращает false, если путь не проходит рядом с ботом (маршрут разошёлся) - тогда вызывающий
+     * запускает свежий поиск от текущей позиции, чтобы бот не разворачивался назад.
+     */
+    private boolean installPlan(List<Move> moves, boolean reached) {
+        int idx = rejoinIndex(moves);
+        if (idx < 0) return false;
+        stopMining();
+        plan = moves;
+        planIndex = idx;
+        wrapped = wrap(moves, reached);
         this.path = wrapped;
-        computing = false;
         stepTicks = 0;
         stuckTicks = 0;
         lastPos = mob.position();
         return true;
     }
 
-    private Path wrap(Plan p) {
-        List<Node> ns = new ArrayList<>(p.moves().size() + 1);
+    /** Индекс ближайшего узла нового пути; -1 если путь слишком далеко от бота. */
+    private int rejoinIndex(List<Move> moves) {
+        if (moves.isEmpty()) return 0;
+        Vec3 pos = mob.position();
+        int bi = 0;
+        double bd = Double.MAX_VALUE;
+        for (int i = 0; i < moves.size(); i++) {
+            double d = Vec3.atBottomCenterOf(moves.get(i).to()).distanceToSqr(pos);
+            if (d < bd) { bd = d; bi = i; }
+        }
+        return bd <= 9.0 ? bi : -1;
+    }
+
+    private Path wrap(List<Move> moves, boolean reached) {
+        List<Node> ns = new ArrayList<>(moves.size() + 1);
         BlockPos mp = mob.blockPosition();
         Node f = new Node(mp.getX(), mp.getY(), mp.getZ());
         f.type = PathType.WALKABLE;
         ns.add(f);
-        for (Move m : p.moves()) {
+        for (Move m : moves) {
             Node n = new Node(m.to().getX(), m.to().getY(), m.to().getZ());
             n.type = PathType.WALKABLE;
             ns.add(n);
         }
-        return new Path(ns, goal, p.reached());
+        return new Path(ns, goal, reached);
     }
 
     private static boolean withinAccuracy(BlockPos a, BlockPos b, int acc) {
@@ -332,20 +364,80 @@ public class BotNavigation extends PathNavigation {
         requestRecompute(1, false);
     }
 
+    // ============================ ВОЗОБНОВЛЯЕМЫЙ ПОИСК ============================
+
+    /** Один тик поиска. Создаёт планировщик при необходимости, двигает его в рамках бюджета. */
+    private void stepSearch(long now) {
+        if (goal == null) { computing = false; planner = null; return; }
+        if (now < cooldownUntil && goal.equals(cooldownGoal)) { computing = false; planner = null; return; }
+        if (!avoid.isEmpty()) avoid.values().removeIf(u -> u <= now);
+        if (!bHas(level)) { computeAt = now + 1; return; }
+
+        if (planner == null) {
+            boolean allowBreak = mob.isAggressive() || tracked != null;
+            planner = new Planner(mob, level, allowBreak, avoid, now);
+            planner.init(mob.blockPosition(), goal, accuracy);
+            if (planner.atGoal()) {
+                installPlan(new ArrayList<>(), true);
+                computing = false; planner = null; searchFails = 0;
+                return;
+            }
+        }
+
+        int status = planner.step();
+        if (status == Planner.RUNNING) {
+            computeAt = now + 1;
+            // Долгий поиск: начинаем идти по лучшему частичному пути, не стоим на месте.
+            if (!provisionalInstalled && now - computeStart >= PROVISIONAL_AFTER) {
+                Plan part = planner.partial();
+                if (part != null && !part.moves().isEmpty() && installPlan(part.moves(), false)) {
+                    provisionalInstalled = true;
+                }
+            }
+            return;
+        }
+
+        // Поиск завершён (FOUND или DONE).
+        Plan p = planner.result();
+        planner = null;
+        computing = false;
+        provisionalInstalled = false;
+        if (DEBUG) System.out.println("[BotNav] " + mob.getName().getString() + " goal=" + goal
+                + " -> " + (p == null ? "NULL" : p.moves().size() + " reached=" + p.reached()));
+        if (p == null || (!p.reached() && p.moves().isEmpty())) {
+            if (++searchFails >= 3) {
+                cooldownUntil = now + 100;
+                cooldownGoal = goal;
+                plan = null; wrapped = null; this.path = null;
+            } else {
+                computeAt = now + 15;
+                computing = true; // повторим попытку позже
+            }
+            return;
+        }
+        searchFails = 0;
+        if (!installPlan(p.moves(), p.reached())) requestRecompute(0, false); // маршрут разошёлся - пересчёт отсюда
+    }
+
+    // ============================ ОСНОВНОЙ ТИК ============================
+
     @Override
     public void tick() {
         this.tick++;
         if (mob.isRemoved() || mob.isDeadOrDying()) { stop(); return; }
         long now = level.getGameTime();
 
+        // 1) Копаем: движение удерживаем, взгляд и ломание ведём сами.
         if (mineQueue != null) {
             hold();
             tickMining(now);
             if (mineQueue != null || plan == null) return;
         }
 
-        if (computing && now >= computeAt && !compute(now)) return;
+        // 2) Поиск (возобновляемый, бюджетный).
+        if (computing && now >= computeAt) stepSearch(now);
 
+        // 3) Трекинг живой цели.
         if (tracked != null && now - lastTrack >= 10) {
             lastTrack = now;
             if (!tracked.isAlive()) { stop(); return; }
@@ -361,9 +453,11 @@ public class BotNavigation extends PathNavigation {
         List<Move> path = this.plan;
         if (path == null) {
             if (!computing) hold();
+            else lookAtGoal(); // пока считаем - смотрим туда, куда хотим идти
             return;
         }
 
+        // 4) Физический выход из застревания (короткий strafе).
         if (strafeTicks > 0) {
             strafeTicks--;
             mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), Math.max(speedModifier, 0.5));
@@ -371,6 +465,7 @@ public class BotNavigation extends PathNavigation {
             return;
         }
 
+        // 5) Исполнение пути: сломать -> перейти -> сломать... со взглядом-опережением.
         while (planIndex < path.size()) {
             Move m = path.get(planIndex);
             if (m.breaks() != null) {
@@ -405,6 +500,7 @@ public class BotNavigation extends PathNavigation {
             }
             stepTicks++;
             if (stepTicks > m.cost() + STEP_TIMEOUT_SLACK) { invalidateStep(now); return; }
+            glanceNextBreak(); // заранее смотрим на блок следующего шага (взгляд + движение едины)
             mob.getMoveControl().setWantedPosition(t.x, m.to().getY(), t.z, speedModifier);
             if (m.ascend() && mob.onGround() && mob.maxUpStep() < 1.0 && h2 < 0.64) {
                 mob.getJumpControl().jump();
@@ -412,7 +508,9 @@ public class BotNavigation extends PathNavigation {
             break;
         }
 
+        // 6) Путь пройден.
         if (this.plan != null && planIndex >= path.size()) {
+            if (computing) { hold(); return; } // ждём, пока поиск достроит полный путь
             boolean reached = wrapped != null && wrapped.canReach();
             BlockPos end = path.isEmpty() ? mob.blockPosition() : path.get(path.size() - 1).to();
             this.plan = null;
@@ -423,10 +521,11 @@ public class BotNavigation extends PathNavigation {
                 goal = ep;
                 if (!withinAccuracy(end, ep, accuracy)) requestRecompute(0, false);
             } else if (!reached && goal != null) {
-                requestRecompute(0, false);
+                requestRecompute(0, false); // частичный путь -> следующий сегмент длинного маршрута
             }
         }
 
+        // 7) Детектор застревания.
         if (this.plan != null && mineQueue == null) {
             Vec3 p = mob.position();
             if (p.distanceToSqr(lastPos) > 0.0025) {
@@ -459,6 +558,13 @@ public class BotNavigation extends PathNavigation {
         mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0);
     }
 
+    /** Пока идёт поиск - мягко смотрим в сторону цели (выглядит осмысленно, а не "зависло"). */
+    private void lookAtGoal() {
+        if (goal == null) return;
+        Vec3 c = Vec3.atCenterOf(goal);
+        mob.getLookControl().setLookAt(c.x, c.y, c.z, 30.0F, 30.0F);
+    }
+
     // ============================ ВЗГЛЯД ============================
 
     /** Точка прицеливания: центр формы коллизии блока (для неполных блоков - их реальный центр). */
@@ -477,9 +583,8 @@ public class BotNavigation extends PathNavigation {
 
     /**
      * Наводит взгляд на блок: полный диапазон pitch, сглаженный доворот, корпус к цели.
-     * LookControl тикает после навигации и иначе сбрасывает pitch (resetXRotOnTick) и режет
-     * yaw головы, поэтому скармливаем ему ту же сглаженную точку с лимитами 360 - он
-     * воспроизводит наш угол, а не сбрасывает его.
+     * LookControl тикает после навигации и иначе сбрасывает pitch и режет yaw головы,
+     * поэтому скармливаем ему ту же сглаженную точку с лимитами 360.
      */
     private void aimAt(BlockPos bp) {
         Vec3 eye = mob.getEyePosition();
@@ -493,19 +598,37 @@ public class BotNavigation extends PathNavigation {
         aimYaw = stepAngle(aimYaw, wantYaw, AIM_YAW_SPEED);
         aimPitch = Mth.clamp(aimPitch + Mth.clamp(wantPitch - aimPitch, -AIM_PITCH_SPEED, AIM_PITCH_SPEED), -89.9F, 89.9F);
 
-        // Полный контроль поворота: голова, корпус и "взгляд" (yRot) - на цель.
         mob.setYRot(aimYaw);
         mob.setYHeadRot(aimYaw);
         mob.setXRot(aimPitch);
-        mob.yBodyRot = aimYaw; // корпус к цели, чтобы clamp головы +/-75 не резал yaw
+        mob.yBodyRot = aimYaw;
 
-        // Точка вдоль нашего сглаженного взгляда: LookControl вычислит из неё ровно наш угол.
         double d = Math.max(1.0, eye.distanceTo(aim));
         double yr = Math.toRadians(aimYaw), pr = Math.toRadians(aimPitch);
         double fx = -Math.sin(yr) * Math.cos(pr);
         double fy = -Math.sin(pr);
         double fz = Math.cos(yr) * Math.cos(pr);
         mob.getLookControl().setLookAt(eye.x + fx * d, eye.y + fy * d, eye.z + fz * d, 360.0F, 360.0F);
+    }
+
+    /** Взгляд-опережение: пока идём, заранее косимся на блок, который будем ломать следующим. */
+    private void glanceNextBreak() {
+        if (plan == null) return;
+        int ni = planIndex + 1;
+        if (ni >= plan.size()) return;
+        Move next = plan.get(ni);
+        if (next.breaks() == null) return;
+        for (BlockPos bp : next.breaks()) {
+            BlockState st = level.getBlockState(bp);
+            if (st.isAir()) continue;
+            if (canBreak(level, bp, st)) {
+                if (mob.getEyePosition().distanceTo(Vec3.atCenterOf(bp)) <= BREAK_REACH + 2.0) {
+                    Vec3 a = aimPoint(bp);
+                    mob.getLookControl().setLookAt(a.x, a.y, a.z, AIM_YAW_SPEED, AIM_PITCH_SPEED);
+                }
+                return;
+            }
+        }
     }
 
     // ============================ КОПАНИЕ ============================
@@ -518,7 +641,7 @@ public class BotNavigation extends PathNavigation {
         mineTicks = 0;
         mineTotal = 0;
         lastStage = -1;
-        aimInit = false; // взгляд стартует от текущего поворота и плавно доворачивает
+        aimInit = false;
         mineExpected = expectedTicks(mob, level.getBlockState(first), first);
         if (mob instanceof AnimatedAttacker aa) {
             aa.setBreakingBlock(first);
@@ -529,7 +652,7 @@ public class BotNavigation extends PathNavigation {
     }
 
     private void stopMining() {
-        if (mineQueue == null) return; // не трогаем анимацию атаки, если не копаем
+        if (mineQueue == null) return;
         level.destroyBlockProgress(mob.getId(), mineQueue[mineIndex], -1);
         mineQueue = null;
         lastStage = -1;
@@ -555,7 +678,7 @@ public class BotNavigation extends PathNavigation {
     }
 
     private void advanceMine() {
-        if (mineQueue == null) return; // страховка от повторного входа
+        if (mineQueue == null) return;
         level.destroyBlockProgress(mob.getId(), mineQueue[mineIndex], -1);
         mineIndex++;
         if (mineIndex >= mineQueue.length) { finishMining(); return; }
@@ -597,7 +720,7 @@ public class BotNavigation extends PathNavigation {
         }
 
         Vec3 c = Vec3.atCenterOf(bp);
-        aimAt(bp); // <-- переписанный взгляд: полный диапазон, сглаживание, корпус к цели
+        aimAt(bp);
         if (mob instanceof AnimatedAttacker aa) {
             int len = Math.max(2, aa.getAttackAnimationLength());
             if (mineTotal % len == len - 1) aa.setAttackingState(false);
@@ -657,13 +780,19 @@ public class BotNavigation extends PathNavigation {
         return Math.max(1, (int) Math.ceil(h * div / MINING_SPEED));
     }
 
+    // ============================ ДАННЫЕ ПУТИ ============================
+
     private record Move(BlockPos to, BlockPos[] breaks, boolean ascend, int cost) {
         Move withoutBreaks() { return new Move(to, null, ascend, cost); }
     }
 
     private record Plan(List<Move> moves, boolean reached) { }
 
+    // ============================ ПЛАНИРОВЩИК (возобновляемый A*) ============================
+
     private static final class Planner {
+        static final int RUNNING = 0, FOUND = 1, DONE = 2;
+
         private static final byte UNLOADED = 0, OPEN = 1, SOLID = 2, WATER = 3, LAVA = 4, DANGER = 5;
         private static final int TRAVERSE = 0, ASCEND_M = 1, FALL_M = 2;
         private static final int[] DX = {1, 1, 0, -1, -1, -1, 0, 1};
@@ -674,17 +803,25 @@ public class BotNavigation extends PathNavigation {
         private final boolean allowBreak;
         private final HashMap<Long, Long> avoid;
         private final long now;
-        private final int layers, maxFall;
+        private final int layers;
         private final double maxRise;
         private final boolean single;
         private final int[] colX, colZ;
         private final HashMap<Long, Cell> cache = new HashMap<>(2048);
         private final BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
+        private final ArrayList<BlockPos> brBuf = new ArrayList<>(8);
+
         private BlockPos goalRef;
         private int accuracy;
+        private int sx, sy, sz;
         private PriorityQueue<N> open;
         private HashMap<Long, Integer> best;
+        private N startNode;
         private N bestPart;
+        private int startH;
+        private int expanded;
+        private Plan result;
+        private boolean atGoal;
 
         private static final class Cell {
             byte kind;
@@ -724,43 +861,61 @@ public class BotNavigation extends PathNavigation {
             layers = Math.max(1, Mth.ceil(mob.getBbHeight() - 1e-4));
             boolean jump = mob.getAttributeValue(Attributes.JUMP_STRENGTH) > 0;
             maxRise = Math.max(mob.maxUpStep(), jump ? 1.25 : 0);
-            maxFall = Math.min(MAX_FALL, Math.max(1, mob.getMaxFallDistance()));
         }
 
-        Plan find(BlockPos start, BlockPos goal, int acc) {
+        void init(BlockPos start, BlockPos goal, int acc) {
             this.accuracy = Math.max(0, acc);
             this.goalRef = goal;
-            int sx = start.getX(), sy = start.getY(), sz = start.getZ();
+            sx = start.getX(); sy = start.getY(); sz = start.getZ();
             for (int d : new int[]{0, 1, -1, 2, -2}) {
-                if (stand(sx, sy + d, sz, null) >= 0) { sy += d; break; }
+                if (body(sx, sy + d, sz, null) >= 0) { sy += d; break; }
             }
-            if (goalTest(sx, sy, sz)) return new Plan(new ArrayList<>(), true);
             open = new PriorityQueue<>((a, b) -> Integer.compare(a.f, b.f));
             best = new HashMap<>(1024);
-            N s = new N(sx, sy, sz, null);
-            s.g = 0; s.h = h(sx, sy, sz); s.f = s.h;
-            bestPart = s;
-            int startH = s.h;
-            open.add(s);
-            best.put(s.key, 0);
-            int exp = 0;
+            startNode = new N(sx, sy, sz, null);
+            startNode.g = 0; startNode.h = h(sx, sy, sz); startNode.f = startNode.h;
+            startH = startNode.h;
+            bestPart = startNode;
+            if (goalTest(sx, sy, sz)) {
+                result = new Plan(new ArrayList<>(), true);
+                atGoal = true;
+                return;
+            }
+            open.add(startNode);
+            best.put(startNode.key, 0);
+        }
+
+        boolean atGoal() { return atGoal; }
+        Plan result() { return result; }
+
+        /** Лучший частичный путь на данный момент (для раннего старта по длинному маршруту). */
+        Plan partial() {
+            if (bestPart != startNode && bestPart.h < startH) return finish(bestPart, false);
+            return null;
+        }
+
+        /** Один бюджетный кусок поиска. Состояние сохраняется между вызовами. */
+        int step() {
             long slice = System.nanoTime();
-            while (!open.isEmpty() && exp < MAX_NODES) {
+            int work = 0;
+            while (!open.isEmpty() && expanded < MAX_NODES) {
                 N u = open.poll();
                 Integer bg = best.get(u.key);
-                if (bg != null && u.g > bg) continue;
-                if (goalTest(u.x, u.y, u.z)) return finish(u, true);
-                exp++;
-                if ((exp & 31) == 0) {
+                boolean stale = bg != null && u.g > bg;
+                work++;
+                if ((work & 31) == 0) {
                     long t = System.nanoTime();
                     boolean ok = bUse(level, 32, t - slice);
                     slice = t;
-                    if (!ok) break;
+                    if (!ok) { if (!stale) open.add(u); return RUNNING; } // не теряем узел
                 }
+                if (stale) continue;
+                if (goalTest(u.x, u.y, u.z)) { result = finish(u, true); return FOUND; }
                 expand(u);
+                expanded++;
             }
-            if (bestPart != s && bestPart.h < startH) return finish(bestPart, false);
-            return null;
+            result = partial();
+            return DONE;
         }
 
         private Plan finish(N u, boolean reached) {
@@ -785,7 +940,7 @@ public class BotNavigation extends PathNavigation {
                 int base = diag ? DIAG : WALK;
                 attempt(u, nx, u.y, nz, base, diag, TRAVERSE);
                 attempt(u, nx, u.y + 1, nz, base + ASCEND, diag, ASCEND_M);
-                for (int k = 1; k <= maxFall; k++) {
+                for (int k = 1; k <= MAX_FALL; k++) {
                     int ny = u.y - k;
                     Cell sup = cell(nx, ny - 1, nz);
                     if (standable(sup)) { attempt(u, nx, ny, nz, base + FALL_PER * k, diag, FALL_M); break; }
@@ -812,7 +967,8 @@ public class BotNavigation extends PathNavigation {
             if (nt < 0) return;
             if (mode != FALL_M && nt - cur > maxRise + 0.05) return;
 
-            List<BlockPos> br = allowBreak ? new ArrayList<>(4) : null;
+            brBuf.clear();
+            List<BlockPos> br = allowBreak ? brBuf : null;
             int water = 0;
             if (mode == TRAVERSE) {
                 water = body(nx, ny, nz, br);
@@ -847,11 +1003,12 @@ public class BotNavigation extends PathNavigation {
             if (br != null) {
                 for (BlockPos p : br) cost += cell(p.getX(), p.getY(), p.getZ()).ticks * BREAK_FACTOR + BREAK_PENALTY;
             }
-            relax(u, nx, ny, nz, cost, br == null || br.isEmpty() ? null : br.toArray(new BlockPos[0]),
-                    mode == ASCEND_M && ny > u.y);
+            BlockPos[] arr = (br != null && !br.isEmpty()) ? br.toArray(new BlockPos[0]) : null;
+            relax(u, nx, ny, nz, cost, arr, mode == ASCEND_M && ny > u.y);
         }
 
         private void relax(N u, int x, int y, int z, int cost, BlockPos[] br, boolean asc) {
+            if (Math.max(Math.abs(x - sx), Math.abs(z - sz)) > MAX_RADIUS) return;
             long key = BlockPos.asLong(x, y, z);
             Long until = avoid.get(key);
             if (until != null && until > now) return;
@@ -918,14 +1075,14 @@ public class BotNavigation extends PathNavigation {
         private boolean standable(Cell c) { return c.kind == SOLID && c.top >= 0.45 && c.top <= 1.05; }
 
         private double supportTop(int x, int y, int z) {
-            double best = -1;
+            double bestTop = -1;
             for (int i = 0; i < colX.length; i++) {
                 Cell c = cell(x + colX[i], y - 1, z + colZ[i]);
                 if (!standable(c)) return -1;
                 double t = (y - 1) + c.top;
-                if (best < 0 || t < best) best = t;
+                if (bestTop < 0 || t < bestTop) bestTop = t;
             }
-            return best;
+            return bestTop;
         }
 
         private boolean breakable(Cell c, int x, int y, int z) {
@@ -955,8 +1112,6 @@ public class BotNavigation extends PathNavigation {
             }
             return water;
         }
-
-        private int stand(int x, int y, int z, List<BlockPos> br) { return body(x, y, z, br); }
 
         private boolean corridor(int x, int a, int z, int b) {
             for (int y = a; y <= b; y++) {
