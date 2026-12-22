@@ -39,7 +39,12 @@ import java.util.PriorityQueue;
  * Стоимость ребра = реальное время (ходьба + ломание рукой по формуле игрока).
  * Без прыжков/паркура/установки блоков. Хитбоксы учитываются (footprint fw x fw, высота fh).
  *
- * ВЕРСИЯ С ОТЛАДКОЙ: логика идентична чистой, добавлено логирование (DEBUG).
+ * Ключевые инварианты (исправляют "в симуляции ок, в игре петляет"):
+ *  1) goalPos всегда равен реальному последнему поисковому(goal) — единый источник правды.
+ *  2) REUSE пути только если путь ведёт именно к запрошенной клетке (pathGoal), а не просто к trackedCell.
+ *  3) Собственное ломание блока НЕ вызывает полный репас: клетки плана отфильтрованы в shouldRecomputePath,
+ *     ванильный ServerLevel-хук больше не сбрасывает прогресс после каждого сломанного блока.
+ *  4) Шаги валидируются лениво каждый тик; репас только когда текущий шаг реально сломан.
  */
 public class BotNavigation extends GroundPathNavigation {
 
@@ -79,7 +84,7 @@ public class BotNavigation extends GroundPathNavigation {
         if (mob instanceof AnimatedAttacker aa) sb.append(" aa.breaking=").append(aa.getBreakingBlock()).append(" aa.attacking=").append(aa.isAttackingState()).append(" aa.ticks=").append(aa.getAttackTicks());
         sb.append(" | stuck=").append(stuckTicks).append(" walkStall=").append(walkStall).append(" digStall=").append(digStall);
         long now = level.getGameTime();
-        sb.append(" failUntil=").append(failUntil).append(" lastRepath=").append(lastRepath).append(" now=").append(now).append(" worldDirty=").append(worldDirty);
+        sb.append(" failUntil=").append(failUntil).append(" lastRepath=").append(lastRepath).append(" now=").append(now);
         sb.append(" | goalPos=").append(goalPos).append(" acc=").append(goalAccuracy).append(" tracked=").append(tracked == null ? "null" : tracked.blockPosition());
         LOG.info("[" + tag() + "] " + sb);
     }
@@ -104,12 +109,13 @@ public class BotNavigation extends GroundPathNavigation {
     private int goalAccuracy;
     @Nullable private Entity tracked;
     private BlockPos trackedCell;
+    /** Все клетки, которые план предполагает пустыми (включая запланированное ломание). */
+    private final LongOpenHashSet plannedCells = new LongOpenHashSet();
 
     private long lastRepath, failUntil;
     private int stuckTicks, digTicks, digRequired, lastStage = -1;
     @Nullable private BlockPos digTarget;
     private Vec3 lastPos = Vec3.ZERO;
-    private boolean worldDirty;
     private int minX, minY, minZ, maxX, maxY, maxZ;
 
     public BotNavigation(Mob mob, Level level) {
@@ -132,15 +138,17 @@ public class BotNavigation extends GroundPathNavigation {
     }
 
     @Nullable @Override public Path createPath(Entity target, int accuracy) {
-        this.tracked = target;
         BlockPos cell = target.blockPosition();
-        if (path != null && !path.isDone() && cell.equals(trackedCell) && currentStepValid()) {
+        if (path != null && !path.isDone() && cell.equals(trackedCell) && cell.equals(pathGoal) && currentStepValid()) {
+            this.tracked = target;
             dbg("createPath(Entity) REUSE cell={}", cell);
             return path;
         }
-        this.trackedCell = cell;
-        dbg("createPath(Entity) target={} cell={} acc={}", target.blockPosition(), cell, accuracy);
-        return createPath(cell, accuracy);
+        dbg("createPath(Entity) target={} cell={} acc={}", cell, cell, accuracy);
+        Path p = createPath(cell, accuracy);
+        // createPath(BlockPos) сбрасывает трекинг (статическая цель) — восстанавливаем для сущности.
+        this.tracked = target; this.trackedCell = cell;
+        return p;
     }
 
     @Override public boolean moveTo(Entity target, double speed) {
@@ -152,6 +160,8 @@ public class BotNavigation extends GroundPathNavigation {
 
     @Nullable @Override public Path createPath(BlockPos pos, int accuracy) {
         if (level.isClientSide) return null;
+        // Статическая цель: трекинг сущности не должен перехватывать путь.
+        this.tracked = null; this.trackedCell = null;
         long now = level.getGameTime();
         if (path != null && !path.isDone() && pos.equals(pathGoal) && currentStepValid()) {
             this.goalPos = pos; this.goalAccuracy = accuracy;
@@ -160,7 +170,10 @@ public class BotNavigation extends GroundPathNavigation {
         }
         this.goalPos = pos; this.goalAccuracy = accuracy;
         if (now < failUntil) { dbg("createPath BLOCKED failUntil={} now={} pos={}", failUntil, now, pos); return null; }
-        if (now - lastRepath < 10 && path != null && !path.isDone()) { dbg("createPath THROTTLE pos={}", pos); return path; }
+        if (now - lastRepath < 10 && path != null && !path.isDone()) {
+            dbg("createPath THROTTLE pos={}", pos);
+            return pos.equals(pathGoal) ? path : null;
+        }
         Path p = search(pos, accuracy);
         lastRepath = now;
         if (p == null) { failUntil = now + 40; dbg("createPath NULL pos={} acc={} (failUntil={})", pos, accuracy, failUntil); return null; }
@@ -170,18 +183,17 @@ public class BotNavigation extends GroundPathNavigation {
 
     @Override public void recomputePath() {
         if (goalPos == null) return;
-        long now = level.getGameTime();
-        if (now - lastRepath < 10) return;
-        dbg("recomputePath goal={}", goalPos);
-        Path p = search(goalPos, goalAccuracy); lastRepath = now;
-        if (p != null) this.path = p; else dbg("recomputePath NULL goal={}", goalPos);
+        repath(level.getGameTime());
     }
 
     @Override public boolean shouldRecomputePath(BlockPos pos) {
         if (path == null || path.isDone()) return false;
+        // Клетки плана (в т.ч. наше собственное ломание) исполняются пошагово:
+        // ломание -> digTick, препятствие/лава/опора -> stepValid -> repath. Полный репас не нужен.
+        if (plannedCells.contains(pos.asLong())) return false;
         if (pos.getX() >= minX && pos.getX() <= maxX && pos.getY() >= minY && pos.getY() <= maxY
                 && pos.getZ() >= minZ && pos.getZ() <= maxZ) {
-            worldDirty = true; cShouldRecompute++;
+            cShouldRecompute++;
             if (DEBUG && cShouldRecompute % 20 == 1) dbg("shouldRecompute HIT#{} pos={} (bbox {}..{} / {}..{} / {}..{})", cShouldRecompute, pos, minX, maxX, minY, maxY, minZ, maxZ);
             return true;
         }
@@ -191,7 +203,10 @@ public class BotNavigation extends GroundPathNavigation {
     @Override public void stop() {
         dbg("STOP (stepsDone={} broken={})", cSteps, cBroken);
         cancelDig();
-        steps = new ArrayList<>(); stepIndex = 0; tracked = null; trackedCell = null;
+        steps = new ArrayList<>(); stepIndex = 0;
+        plannedCells.clear();
+        tracked = null; trackedCell = null;
+        goalPos = null; pathGoal = null; failUntil = 0;
         super.stop();
     }
 
@@ -214,6 +229,8 @@ public class BotNavigation extends GroundPathNavigation {
     @Nullable private Path search(BlockPos goal, int accuracy) {
         long t0 = System.nanoTime();
         cSearch++;
+        // Единый источник правды: любой поиск фиксирует реальную цель.
+        this.goalPos = goal; this.goalAccuracy = accuracy;
         int[] s = startCell();
         if (s == null) { cSearchFail++; dbg("SEARCH start=null pos={} onGround={} -> NULL", fmt(mob.position()), mob.onGround()); return null; }
         if (Math.abs(s[0]-goal.getX()) + Math.abs(s[1]-goal.getY()) + Math.abs(s[2]-goal.getZ()) <= accuracy) {
@@ -294,6 +311,8 @@ public class BotNavigation extends GroundPathNavigation {
             if (i < chain.size() - 1) st.add(new Step(n.x, n.y, n.z, clearCells(chain.get(i + 1), n)));
         }
         this.steps = st; this.stepIndex = 0; this.pathGoal = goal;
+        plannedCells.clear();
+        for (Step step : st) for (long k : step.clear) plannedCells.add(k);
         walkStall = 0; digStall = 0; lastLoggedStep = -1;
         Path p = new Path(pn, goal, reached);
         this.path = p;
@@ -586,11 +605,11 @@ public class BotNavigation extends GroundPathNavigation {
         if (path == null || path.isDone()) { cancelDig(); return; }
         if (tracked != null) {
             if (!tracked.isAlive() || tracked.isRemoved()) { dbg("tracked dead -> stop"); stop(); return; }
-            if (now % 5 == 0 && !tracked.blockPosition().equals(trackedCell) && now - lastRepath >= 10) {
+            if (now % 5 == 0 && now >= failUntil && !tracked.blockPosition().equals(trackedCell) && now - lastRepath >= 10) {
                 dbg("tracked moved {} -> repath", tracked.blockPosition());
                 trackedCell = tracked.blockPosition();
                 Path p = search(trackedCell, 0); lastRepath = now;
-                if (p != null) this.path = p; else failUntil = now + 40;
+                if (p == null) failUntil = now + 40;
             }
         }
         if (stepIndex >= steps.size()) return;
@@ -599,15 +618,25 @@ public class BotNavigation extends GroundPathNavigation {
             lastLoggedStep = stepIndex;
             dbg("STEP {} dest={},{},{} clearCells={} hasSolid={} support={}", stepIndex, s.x, s.y, s.z, s.clear.length, hasSolid(s), f2(maxSupport(s.x, s.y-1, s.z, null)));
         }
-        if (worldDirty || !stepValid(s)) {
-            dbg("REPATH reason={} step={}", worldDirty ? "worldDirty" : "stepInvalid", stepIndex);
-            if (!stepValid(s)) dumpNow("stepInvalid");
-            worldDirty = false; repath(now); return;
+        if (!stepValid(s)) {
+            dbg("REPATH reason=stepInvalid step={}", stepIndex);
+            dumpNow("stepInvalid");
+            // Не дрейфовать по старому wanted, пока репас заторможен.
+            mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0.0);
+            repath(now);
+            return;
         }
         if (hasSolid(s)) { digTick(s); stuckTicks = 0; walkStall = 0; }
-        else { walkTick(s); detectStuck(); digStall = 0; }
-        if (digTarget == null && mob.position().distanceToSqr(Vec3.atBottomCenterOf(new BlockPos(s.x, s.y, s.z))) > 9) {
-            dbg("REPATH reason=drift step={}", stepIndex); repath(now);
+        else {
+            walkTick(s); detectStuck(); digStall = 0;
+            if (digTarget == null) {
+                // Дрейф = горизонтальный уход от центра шага; перепад высот сюда не мешает (падения/шаги вверх).
+                double ddx = mob.getX() - (s.x + fw/2.0), ddz = mob.getZ() - (s.z + fw/2.0);
+                if (ddx*ddx + ddz*ddz > 9) {
+                    dbg("REPATH reason=drift step={}", stepIndex);
+                    repath(now);
+                }
+            }
         }
     }
 
@@ -615,7 +644,7 @@ public class BotNavigation extends GroundPathNavigation {
         cRepath++;
         if (now - lastRepath < 10 || goalPos == null) { dbg("repath skipped (throttle/no-goal) now={} last={}", now, lastRepath); return; }
         Path p = search(goalPos, goalAccuracy); lastRepath = now;
-        if (p != null) this.path = p; else { failUntil = now + 40; dbg("repath NULL -> stop"); stop(); }
+        if (p == null) { failUntil = now + 40; dbg("repath NULL -> stop"); stop(); }
     }
     private boolean hasSolid(Step s) {
         for (long k : s.clear) { int t = type(info(k, null)); if (t == GROUND || t == SOLID) return true; }
@@ -623,7 +652,11 @@ public class BotNavigation extends GroundPathNavigation {
     }
     private boolean stepValid(Step s) {
         if (!supAny(s.x, s.y-1, s.z, null, null)) return false;
-        for (long k : s.clear) { int i = info(k, null); int t = type(i); if ((t == GROUND || t == SOLID) && bt(i) >= UNBREAKABLE) return false; }
+        for (long k : s.clear) {
+            int i = info(k, null); int t = type(i);
+            if (t == LAVA || t == DANGER || t == MAGMA) return false;
+            if ((t == GROUND || t == SOLID) && bt(i) >= UNBREAKABLE) return false;
+        }
         return true;
     }
     private boolean currentStepValid() { return stepIndex < steps.size() && stepValid(steps.get(stepIndex)); }
