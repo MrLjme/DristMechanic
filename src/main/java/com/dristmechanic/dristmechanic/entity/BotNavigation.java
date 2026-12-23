@@ -45,6 +45,8 @@ import java.util.PriorityQueue;
  *  3) Собственное ломание блока НЕ вызывает полный репас: клетки плана отфильтрованы в shouldRecomputePath,
  *     ванильный ServerLevel-хук больше не сбрасывает прогресс после каждого сломанного блока.
  *  4) Шаги валидируются лениво каждый тик; репас только когда текущий шаг реально сломан.
+ *  5) Ломаем минимальный набор клеток (как Baritone): горизонталь — fh слоёв, слой над головой —
+ *     только при неполной опоре; опорный блок назначения никогда не ломается.
  */
 public class BotNavigation extends GroundPathNavigation {
 
@@ -319,22 +321,30 @@ public class BotNavigation extends GroundPathNavigation {
         return p;
     }
 
+    // Минимальный набор клеток под ломание — как в Baritone (MovementTraverse ломает ровно 2 блока,
+    // MovementAscend/Descend — 3). Лишний слой над головой (y+fh) нужен ТОЛЬКО при неполной опоре
+    // (полублок), ровно как проверяет standable. Опорный блок назначения (n.y-1) никогда не ломается.
     private long[] clearCells(SNode prev, SNode n) {
         LongOpenHashSet set = new LongOpenHashSet();
         int dx = Integer.signum(n.x-prev.x), dz = Integer.signum(n.z-prev.z), dy = n.y-prev.y;
         if (dy == 1) {
+            boolean headroom = maxSupport(n.x, n.y-1, n.z, null) < 0.999;
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
                 for (int fy = 0; fy < fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
                 set.add(BlockPos.asLong(prev.x+fx, prev.y+fh, prev.z+fz));
+                if (headroom) set.add(BlockPos.asLong(n.x+fx, n.y+fh, n.z+fz));
             }
         } else if (dy < 0 && (dx != 0 || dz != 0)) {
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
                 for (int fy = 0; fy < -dy + fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
         } else if (dy == 0 && (dx != 0 || dz != 0)) {
+            int layers = fh + (maxSupport(n.x, n.y-1, n.z, null) < 0.999 ? 1 : 0);
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-                for (int fy = 0; fy <= fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
+                for (int fy = 0; fy < layers; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
         } else if (dy == -1 && dx == 0 && dz == 0) {
-            for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) set.add(BlockPos.asLong(n.x+fx, n.y-1, n.z+fz));
+            // Копаем вниз: ломаем пол под ногами (n.y), а НЕ новую опору (n.y-1).
+            for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
+                for (int fy = 0; fy < fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
         }
         return set.toLongArray();
     }
@@ -377,7 +387,8 @@ public class BotNavigation extends GroundPathNavigation {
                 }
             }
             if (sw == null && supAny(nx, y-1, nz, cur.cum, cache)) {
-                long[] br = collectBreaks(tunnelCells(nx, y, nz), eye, cur.cum, cache);
+                boolean headroom = maxSupport(nx, y-1, nz, cur.cum) < 0.999;
+                long[] br = collectBreaks(tunnelCells(nx, y, nz, headroom), eye, cur.cum, cache);
                 if (br != null && br.length > 0) out.add(new Move(nx, y, nz, base + breakCost(br, cur.cum, cache), br));
             }
         }
@@ -399,9 +410,11 @@ public class BotNavigation extends GroundPathNavigation {
 
     private long[] ascendCells(int x, int y, int z, int nx, int nz) {
         LongOpenHashSet s = new LongOpenHashSet();
+        boolean headroom = maxSupport(nx, y, nz, null) < 0.999;
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
             for (int fy = 0; fy < fh; fy++) s.add(BlockPos.asLong(nx+fx, y+1+fy, nz+fz));
             s.add(BlockPos.asLong(x+fx, y+fh, z+fz));
+            if (headroom) s.add(BlockPos.asLong(nx+fx, y+1+fh, nz+fz));
         }
         return s.toLongArray();
     }
@@ -411,10 +424,11 @@ public class BotNavigation extends GroundPathNavigation {
             for (int fy = 0; fy < d+fh; fy++) s.add(BlockPos.asLong(nx+fx, ny+fy, nz+fz));
         return s.toLongArray();
     }
-    private long[] tunnelCells(int nx, int y, int nz) {
+    private long[] tunnelCells(int nx, int y, int nz, boolean headroom) {
         LongOpenHashSet s = new LongOpenHashSet();
+        int layers = fh + (headroom ? 1 : 0);
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-            for (int fy = 0; fy <= fh; fy++) s.add(BlockPos.asLong(nx+fx, y+fy, nz+fz));
+            for (int fy = 0; fy < layers; fy++) s.add(BlockPos.asLong(nx+fx, y+fy, nz+fz));
         return s.toLongArray();
     }
     private long[] belowCells(int x, int y, int z) {
