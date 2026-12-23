@@ -19,17 +19,17 @@ import java.util.concurrent.ConcurrentHashMap;
 public class RaidHUD {
 
     private static final long EXPIRE_MS = 5000;
-    private static final Map<Long, FarmDisplayData> farmsData = new ConcurrentHashMap<>();
     private static final double MAX_RENDER_DISTANCE_SQ = 70.0 * 70.0;
+    private static final Map<Long, FarmDisplayData> farmsData = new ConcurrentHashMap<>();
 
-    private record FarmDisplayData(
-            double centerX, double centerZ, boolean active,
-            int currentValue, int maxValue, boolean raidActive, long lastUpdateMs) {}
+    private record FarmDisplayData(double centerX, double centerZ, boolean active,
+                                   int currentValue, int maxValue, boolean raidActive,
+                                   int countdownTicks, long lastUpdateMs) {}
 
     public static void updateData(int farmX, int farmZ, double centerX, double centerZ,
-                                  boolean active, int current, int max, boolean raid) {
+                                  boolean active, int current, int max, boolean raid, int countdown) {
         farmsData.put(chunkKey(farmX, farmZ), new FarmDisplayData(
-                centerX, centerZ, active, current, max, raid, System.currentTimeMillis()));
+                centerX, centerZ, active, current, max, raid, countdown, System.currentTimeMillis()));
         cleanupExpired();
     }
 
@@ -45,46 +45,38 @@ public class RaidHUD {
     private static FarmDisplayData findNearest() {
         Player player = Minecraft.getInstance().player;
         if (player == null || farmsData.isEmpty()) return null;
-
         FarmDisplayData best = null;
         double bestDist = Double.MAX_VALUE;
-
         for (FarmDisplayData d : farmsData.values()) {
             double dx = player.getX() - d.centerX();
             double dz = player.getZ() - d.centerZ();
             double distSq = dx * dx + dz * dz;
-            if (distSq > MAX_RENDER_DISTANCE_SQ) continue;
-            if (distSq < bestDist) {
-                bestDist = distSq;
-                best = d;
-            }
+            if (distSq > MAX_RENDER_DISTANCE_SQ || distSq >= bestDist) continue;
+            bestDist = distSq;
+            best = d;
         }
         return best;
     }
 
     @SubscribeEvent
     public static void registerGuiLayers(RegisterGuiLayersEvent event) {
-        event.registerAbove(
-                VanillaGuiLayers.HOTBAR,
+        event.registerAbove(VanillaGuiLayers.HOTBAR,
                 ResourceLocation.fromNamespaceAndPath(Dristmechanic.MODID, "raid_hud"),
                 (g, delta) -> {
                     Minecraft mc = Minecraft.getInstance();
-                    if (mc.player == null) return;
+                    if (mc.player == null || mc.options.hideGui) return;
                     cleanupExpired();
                     FarmDisplayData nearest = findNearest();
                     if (nearest == null || nearest.currentValue() <= 0) return;
                     draw(g, nearest);
-                }
-        );
+                });
     }
 
     private static final int YELLOW_MAX = 100;
     private static final int ORANGE_MAX = 1000;
     private static final int RED_MAX = 10000;
     private static final int PURPLE_MAX = 100000;
-
     private static final int INNER_ALPHA = 0xD9;
-
     private static final int COLOR_YELLOW = 0xFFFDDB48;
     private static final int COLOR_ORANGE = 0xFFF08229;
     private static final int COLOR_RED = 0xFFC80403;
@@ -107,12 +99,6 @@ public class RaidHUD {
         if (purple) {
             g.fill(x - 3, y - 3, x + width + 3, y + height + 3, COLOR_PURPLE_OUTLINE);
             g.fill(x - 2, y - 2, x + width + 2, y + height + 2, COLOR_PURPLE_BAND);
-        } else {
-            g.fill(x - 3, y - 3, x + width + 3, y + height + 3, 0xFF7D1E17);
-            g.fill(x - 2, y - 2, x + width + 2, y + height + 2, COLOR_FRAME);
-        }
-
-        if (purple) {
             float ratio = Mth.clamp((value - RED_MAX) / (float) (PURPLE_MAX - RED_MAX), 0F, 1F);
             int fillW = (int) (width * ratio);
             g.fillGradient(x, y, x + width, y + height,
@@ -126,11 +112,12 @@ public class RaidHUD {
                 g.fill(x, y + height - 1, x + fillW, y + height, 0x66000000);
             }
         } else {
+            g.fill(x - 3, y - 3, x + width + 3, y + height + 3, 0xFF7D1E17);
+            g.fill(x - 2, y - 2, x + width + 2, y + height + 2, COLOR_FRAME);
             int segW = width / 3;
             int[] from = {0, YELLOW_MAX, ORANGE_MAX};
             int[] to = {YELLOW_MAX, ORANGE_MAX, RED_MAX};
             int[] bright = {COLOR_YELLOW, COLOR_ORANGE, COLOR_RED};
-
             for (int i = 0; i < 3; i++) {
                 int sx = x + i * segW;
                 int sw = (i == 2) ? width - segW * 2 : segW;

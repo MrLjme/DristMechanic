@@ -2,6 +2,7 @@ package com.dristmechanic.dristmechanic.handler;
 
 import com.dristmechanic.dristmechanic.Config;
 import com.dristmechanic.dristmechanic.Dristmechanic;
+import com.dristmechanic.dristmechanic.entity.BotNavigation;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.ChatFormatting;
@@ -26,7 +27,11 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 @EventBusSubscriber(modid = Dristmechanic.MODID)
@@ -35,26 +40,23 @@ public class DristCommands {
     private static final int MARKER_LIFE_TICKS = 200;
     private static final Map<ResourceKey<Level>, List<MarkerEntry>> activeMarkers = new ConcurrentHashMap<>();
 
-    private static class MarkerEntry {
-        final UUID uuid;
-        final long removeAtTick;
-
-        MarkerEntry(UUID uuid, long removeAtTick) {
-            this.uuid = uuid;
-            this.removeAtTick = removeAtTick;
-        }
-    }
+    private record MarkerEntry(UUID uuid, long removeAtTick) {}
 
     @SubscribeEvent
     public static void registerCommands(RegisterCommandsEvent event) {
         CommandDispatcher<CommandSourceStack> dispatcher = event.getDispatcher();
-
-        dispatcher.register(
-                Commands.literal("drist")
-                        .then(Commands.literal("farm")
-                                .executes(DristCommands::executeFarmInfo)
-                        )
-        );
+        dispatcher.register(Commands.literal("drist")
+                .then(Commands.literal("farm")
+                        .executes(DristCommands::farmInfo)
+                        .then(Commands.literal("start")
+                                .requires(s -> s.hasPermission(2))
+                                .executes(DristCommands::farmStart))
+                        .then(Commands.literal("cancel")
+                                .requires(s -> s.hasPermission(2))
+                                .executes(DristCommands::farmCancel)))
+                .then(Commands.literal("debug")
+                        .requires(s -> s.hasPermission(2))
+                        .then(Commands.literal("nav").executes(DristCommands::toggleNavDebug))));
     }
 
     @SubscribeEvent
@@ -62,203 +64,156 @@ public class DristCommands {
         for (ServerLevel level : event.getServer().getAllLevels()) {
             List<MarkerEntry> markers = activeMarkers.get(level.dimension());
             if (markers == null) continue;
-
             long now = level.getGameTime();
             Iterator<MarkerEntry> it = markers.iterator();
             while (it.hasNext()) {
                 MarkerEntry entry = it.next();
-                if (now >= entry.removeAtTick) {
-                    Entity entity = level.getEntity(entry.uuid);
+                if (now >= entry.removeAtTick()) {
+                    Entity entity = level.getEntity(entry.uuid());
                     if (entity != null) entity.discard();
                     it.remove();
                 }
             }
-            if (markers.isEmpty()) {
-                activeMarkers.remove(level.dimension());
-            }
+            if (markers.isEmpty()) activeMarkers.remove(level.dimension());
         }
     }
 
-    private static int executeFarmInfo(CommandContext<CommandSourceStack> ctx) {
+    private static FarmManager.FarmData requireFarm(CommandContext<CommandSourceStack> ctx) {
         CommandSourceStack source = ctx.getSource();
-
         ServerPlayer player = source.getPlayer();
         if (player == null) {
-            source.sendFailure(Component.literal("Эту команду может использовать только игрок!")
-                    .withStyle(ChatFormatting.RED));
-            return 0;
+            source.sendFailure(Component.translatable("command.dristmechanic.player_only").withStyle(ChatFormatting.RED));
+            return null;
         }
+        FarmManager.FarmData farm = findNearestFarm(player.serverLevel(), player.blockPosition());
+        if (farm == null) {
+            source.sendFailure(Component.translatable("command.dristmechanic.farm_not_found").withStyle(ChatFormatting.RED));
+        }
+        return farm;
+    }
 
+    private static int farmInfo(CommandContext<CommandSourceStack> ctx) {
+        FarmManager.FarmData farm = requireFarm(ctx);
+        if (farm == null) return 0;
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayer();
         ServerLevel level = player.serverLevel();
-        BlockPos playerPos = player.blockPosition();
-
-        FarmManager.FarmData nearest = findNearestFarm(level, playerPos);
-
-        if (nearest == null) {
-            source.sendFailure(Component.literal("Поблизости не обнаружено ни одного огорода!")
-                    .withStyle(ChatFormatting.RED));
-            return 0;
-        }
 
         clearMarkers(level);
-        spawnChunkMarkers(level, nearest, playerPos.getY() + 2);
+        spawnChunkMarkers(level, farm, player.blockPosition().getY() + 2);
 
-        ChunkPos mainChunk = nearest.getMainChunk();
-        int rawCount = nearest.getRawCropCount();
-        int spentCount = nearest.getSpentCropCount();
-        int accumulated = nearest.getAccumulatedValue();
-        boolean raidActive = nearest.isRaidActive();
-        long countdown = nearest.getRaidCountdown(level);
-        Vec3 center = nearest.getFarmCenter();
+        ChunkPos main = farm.getMainChunk();
+        Vec3 center = farm.getFarmCenter() != null ? farm.getFarmCenter()
+                : new Vec3(main.getMiddleBlockX(), player.getY(), main.getMiddleBlockZ());
+        double distance = Math.sqrt(center.distanceToSqr(player.getX(), player.getY(), player.getZ()));
+        long countdown = farm.getRaidCountdown(level);
 
-        if (center == null) {
-            center = new Vec3(
-                    mainChunk.getMiddleBlockX(),
-                    playerPos.getY(),
-                    mainChunk.getMiddleBlockZ()
-            );
-        }
-
-        double distance = Math.sqrt(center.distanceToSqr(
-                playerPos.getX(), playerPos.getY(), playerPos.getZ()
-        ));
-
-        Component header = Component.literal("=== Информация об огороде ===")
-                .withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD);
-
-        Component centerLine = Component.literal("Центр: ")
-                .append(Component.literal(String.format("X: %.1f  Y: %.1f  Z: %.1f", center.x, center.y, center.z))
-                        .withStyle(ChatFormatting.YELLOW));
-
-        Component chunkLine = Component.literal("Главный чанк: ")
-                .append(Component.literal(mainChunk.x + ", " + mainChunk.z)
-                        .withStyle(ChatFormatting.YELLOW));
-
-        Component cropsLine = Component.literal("Растений: ")
-                .append(Component.literal(String.valueOf(rawCount)).withStyle(ChatFormatting.YELLOW))
-                .append(Component.literal(" (выросло: ").withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(String.valueOf(spentCount)).withStyle(ChatFormatting.YELLOW))
-                .append(Component.literal(")").withStyle(ChatFormatting.GRAY));
-
-        Component valueLine = Component.literal("Накопленная ценность: ")
-                .append(Component.literal(String.valueOf(accumulated)).withStyle(ChatFormatting.GOLD))
-                .append(Component.literal(" / ").withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(String.valueOf(Config.MAX_CROP_VALUE.get())).withStyle(ChatFormatting.GREEN));
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.header")
+                .withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD), false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.center",
+                String.format("%.1f %.1f %.1f", center.x, center.y, center.z)).withStyle(ChatFormatting.YELLOW), false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.chunk", main.x, main.z)
+                .withStyle(ChatFormatting.YELLOW), false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.crops",
+                farm.getRawCropCount(), farm.getSpentCropCount()).withStyle(ChatFormatting.YELLOW), false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.value",
+                farm.getAccumulatedValue(), Config.MAX_CROP_VALUE.get()).withStyle(ChatFormatting.GOLD), false);
 
         Component raidLine;
-        if (raidActive) {
-            raidLine = Component.literal("Рейд: ")
-                    .append(Component.literal(" АКТИВЕН ").withStyle(ChatFormatting.RED, ChatFormatting.BOLD));
+        if (farm.isRaidActive()) {
+            raidLine = Component.translatable("command.dristmechanic.farm.raid_active").withStyle(ChatFormatting.RED, ChatFormatting.BOLD);
         } else if (countdown > 0) {
-            long seconds = countdown / 20;
-            long mins = seconds / 60;
-            long secs = seconds % 60;
-            raidLine = Component.literal("Рейд через: ")
-                    .append(Component.literal(String.format("%02d:%02d", mins, secs))
-                            .withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
-        } else if (accumulated > 0) {
-            raidLine = Component.literal("Рейд: ")
-                    .append(Component.literal("скоро начнётся").withStyle(ChatFormatting.YELLOW));
+            long s = countdown / 20;
+            raidLine = Component.translatable("command.dristmechanic.farm.raid_in",
+                    String.format("%02d:%02d", s / 60, s % 60)).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD);
+        } else if (farm.getAccumulatedValue() > 0) {
+            raidLine = Component.translatable("command.dristmechanic.farm.raid_soon").withStyle(ChatFormatting.YELLOW);
         } else {
-            raidLine = Component.literal("Рейд: ")
-                    .append(Component.literal("не запланирован").withStyle(ChatFormatting.GRAY));
+            raidLine = Component.translatable("command.dristmechanic.farm.raid_none").withStyle(ChatFormatting.GRAY);
         }
-
-        Component distLine = Component.literal("Расстояние до тебя: ")
-                .append(Component.literal(String.format("%.1f блоков", distance)).withStyle(ChatFormatting.AQUA));
-
-        Component markerLine = Component.literal("Маркеры: ")
-                .append(Component.literal("показаны по углам чанков (10 сек)").withStyle(ChatFormatting.GREEN));
-
-        source.sendSuccess(() -> header, false);
-        source.sendSuccess(() -> centerLine, false);
-        source.sendSuccess(() -> chunkLine, false);
-        source.sendSuccess(() -> cropsLine, false);
-        source.sendSuccess(() -> valueLine, false);
         source.sendSuccess(() -> raidLine, false);
-        source.sendSuccess(() -> distLine, false);
-        source.sendSuccess(() -> markerLine, false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.distance",
+                String.format("%.1f", distance)).withStyle(ChatFormatting.AQUA), false);
+        source.sendSuccess(() -> Component.translatable("command.dristmechanic.farm.markers")
+                .withStyle(ChatFormatting.GREEN), false);
+        return 1;
+    }
 
+    private static int farmStart(CommandContext<CommandSourceStack> ctx) {
+        FarmManager.FarmData farm = requireFarm(ctx);
+        if (farm == null) return 0;
+        ServerLevel level = ctx.getSource().getPlayer().serverLevel();
+        if (farm.startRaidNow(level)) {
+            ctx.getSource().sendSuccess(() -> Component.translatable("command.dristmechanic.farm.started")
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        }
+        ctx.getSource().sendFailure(Component.translatable("command.dristmechanic.farm.start_no_value"));
+        return 0;
+    }
+
+    private static int farmCancel(CommandContext<CommandSourceStack> ctx) {
+        FarmManager.FarmData farm = requireFarm(ctx);
+        if (farm == null) return 0;
+        farm.cancelRaid(ctx.getSource().getPlayer().serverLevel());
+        ctx.getSource().sendSuccess(() -> Component.translatable("command.dristmechanic.farm.cancelled")
+                .withStyle(ChatFormatting.GREEN), true);
+        return 1;
+    }
+
+    private static int toggleNavDebug(CommandContext<CommandSourceStack> ctx) {
+        BotNavigation.DEBUG = !BotNavigation.DEBUG;
+        Component msg = Component.translatable(BotNavigation.DEBUG
+                ? "command.dristmechanic.debug.nav_on" : "command.dristmechanic.debug.nav_off");
+        ctx.getSource().sendSuccess(() -> msg, true);
         return 1;
     }
 
     private static void clearMarkers(ServerLevel level) {
         List<MarkerEntry> old = activeMarkers.remove(level.dimension());
-        if (old != null) {
-            for (MarkerEntry entry : old) {
-                Entity entity = level.getEntity(entry.uuid);
-                if (entity != null) entity.discard();
-            }
+        if (old == null) return;
+        for (MarkerEntry entry : old) {
+            Entity entity = level.getEntity(entry.uuid());
+            if (entity != null) entity.discard();
         }
     }
 
     private static void spawnChunkMarkers(ServerLevel level, FarmManager.FarmData farm, int markerY) {
-        Map<ChunkPos, FarmManager.FarmData> allFarms = FarmManager.getFarmsForLevel(level);
-        if (allFarms == null) return;
-
-        Set<ChunkPos> farmChunks = new HashSet<>();
-        for (Map.Entry<ChunkPos, FarmManager.FarmData> entry : allFarms.entrySet()) {
-            if (entry.getValue() == farm) {
-                farmChunks.add(entry.getKey());
-            }
-        }
-
-        if (farmChunks.isEmpty()) return;
-
-        List<MarkerEntry> newMarkers = new ArrayList<>();
+        List<MarkerEntry> markers = new ArrayList<>();
         long removeAt = level.getGameTime() + MARKER_LIFE_TICKS;
-
-        for (ChunkPos chunk : farmChunks) {
+        // Исправлено: маркеры по ВСЕМ чанкам фермы (раньше — только главный).
+        for (ChunkPos chunk : farm.getChunks()) {
             int baseX = chunk.x << 4;
             int baseZ = chunk.z << 4;
             int[][] corners = {{0, 0}, {15, 0}, {0, 15}, {15, 15}};
-
             for (int[] corner : corners) {
                 ArmorStand marker = EntityType.ARMOR_STAND.create(level);
                 if (marker == null) continue;
-
                 marker.setPos(baseX + corner[0] + 0.5, markerY, baseZ + corner[1] + 0.5);
                 marker.setInvisible(true);
                 marker.setNoGravity(true);
                 marker.setInvulnerable(true);
                 marker.setNoBasePlate(true);
                 marker.setItemSlot(EquipmentSlot.HEAD, new ItemStack(Items.GLOWSTONE));
-
                 level.addFreshEntity(marker);
-                newMarkers.add(new MarkerEntry(marker.getUUID(), removeAt));
+                markers.add(new MarkerEntry(marker.getUUID(), removeAt));
             }
         }
-
-        if (!newMarkers.isEmpty()) {
-            activeMarkers.put(level.dimension(), newMarkers);
-        }
+        if (!markers.isEmpty()) activeMarkers.put(level.dimension(), markers);
     }
 
     private static FarmManager.FarmData findNearestFarm(ServerLevel level, BlockPos pos) {
-        Map<ChunkPos, FarmManager.FarmData> farms = FarmManager.getFarmsForLevel(level);
-        if (farms == null || farms.isEmpty()) return null;
-
-        Set<FarmManager.FarmData> unique = Collections.newSetFromMap(new IdentityHashMap<>());
-        unique.addAll(farms.values());
-
         FarmManager.FarmData nearest = null;
-        double nearestDistSq = Double.MAX_VALUE;
-
-        for (FarmManager.FarmData farm : unique) {
+        double best = Double.MAX_VALUE;
+        for (FarmManager.FarmData farm : FarmManager.getAllFarms(level)) {
             Vec3 center = farm.getFarmCenter();
             if (center == null) {
                 ChunkPos chunk = farm.getMainChunk();
                 center = new Vec3(chunk.getMiddleBlockX(), pos.getY(), chunk.getMiddleBlockZ());
             }
-
-            double distSq = center.distanceToSqr(pos.getX(), pos.getY(), pos.getZ());
-
-            if (distSq < nearestDistSq) {
-                nearestDistSq = distSq;
-                nearest = farm;
-            }
+            double dist = center.distanceToSqr(pos.getX(), pos.getY(), pos.getZ());
+            if (dist < best) { best = dist; nearest = farm; }
         }
-
         return nearest;
     }
 }

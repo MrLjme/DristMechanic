@@ -3,9 +3,7 @@ package com.dristmechanic.dristmechanic.entity;
 import com.dristmechanic.dristmechanic.init.ModEntities;
 import com.dristmechanic.dristmechanic.init.ModSounds;
 import com.dristmechanic.dristmechanic.procedures.ImpactProcedure;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.sounds.SoundSource;
-import net.minecraft.util.RandomSource;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
@@ -13,8 +11,6 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.projectile.AbstractArrow;
 import net.minecraft.world.entity.projectile.ItemSupplier;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.enchantment.EnchantmentHelper;
-import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
@@ -22,41 +18,22 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.api.distmarker.OnlyIn;
 
-import javax.annotation.Nullable;
-
-@OnlyIn(value = Dist.CLIENT, _interface = ItemSupplier.class)
 public class TapeEntity extends AbstractArrow implements ItemSupplier {
-    public static final ItemStack PROJECTILE_ITEM = ItemStack.EMPTY;
-    private int knockback = 0;
 
-    public TapeEntity(EntityType<? extends TapeEntity> type, Level world) {
-        super(type, world);
+    private int knockback;
+
+    public TapeEntity(EntityType<? extends TapeEntity> type, Level level) {
+        super(type, level);
+        this.pickup = Pickup.DISALLOWED;
     }
 
-    public TapeEntity(EntityType<? extends TapeEntity> type, double x, double y, double z, Level world, @Nullable ItemStack firedFromWeapon) {
-        super(type, x, y, z, world, PROJECTILE_ITEM, firedFromWeapon);
-        if (firedFromWeapon != null) {
-            setKnockback(EnchantmentHelper.getItemEnchantmentLevel(world.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.KNOCKBACK), firedFromWeapon));
-        }
+    public TapeEntity(EntityType<? extends TapeEntity> type, LivingEntity shooter, Level level) {
+        super(type, shooter, level, ItemStack.EMPTY, null);
+        this.pickup = Pickup.DISALLOWED;
     }
 
-    public TapeEntity(EntityType<? extends TapeEntity> type, LivingEntity entity, Level world, @Nullable ItemStack firedFromWeapon) {
-        super(type, entity, world, PROJECTILE_ITEM, firedFromWeapon);
-        if (firedFromWeapon != null) {
-            setKnockback(EnchantmentHelper.getItemEnchantmentLevel(world.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.KNOCKBACK), firedFromWeapon));
-        }
-    }
-
-    @Override
-    @OnlyIn(Dist.CLIENT)
-    public ItemStack getItem() {
-        return PROJECTILE_ITEM;
-    }
-
-    @Override
-    protected ItemStack getDefaultPickupItem() {
-        return ItemStack.EMPTY;
-    }
+    @Override protected ItemStack getDefaultPickupItem() { return ItemStack.EMPTY; }
+    @Override @OnlyIn(Dist.CLIENT) public ItemStack getItem() { return ItemStack.EMPTY; }
 
     @Override
     protected void doPostHurtEffects(LivingEntity entity) {
@@ -64,73 +41,56 @@ public class TapeEntity extends AbstractArrow implements ItemSupplier {
         entity.setArrowCount(entity.getArrowCount() - 1);
     }
 
-    public void setKnockback(int knockback) {
-        this.knockback = knockback;
-    }
+    public void setKnockback(int knockback) { this.knockback = knockback; }
 
     @Override
-    protected void doKnockback(LivingEntity livingEntity, DamageSource damageSource) {
+    protected void doKnockback(LivingEntity target, DamageSource source) {
         if (knockback > 0) {
-            double d1 = Math.max(0.0, 1.0 - livingEntity.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE));
-            Vec3 vec3 = this.getDeltaMovement().multiply(1.0, 0.0, 1.0).normalize().scale(knockback * 0.6 * d1);
-            if (vec3.lengthSqr() > 0.0) {
-                livingEntity.push(vec3.x, 0.1, vec3.z);
-            }
+            double resist = Math.max(0.0, 1.0 - target.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE));
+            Vec3 push = this.getDeltaMovement().multiply(1.0, 0.0, 1.0).normalize().scale(knockback * 0.6 * resist);
+            if (push.lengthSqr() > 0.0) target.push(push.x, 0.1, push.z);
         } else {
-            super.doKnockback(livingEntity, damageSource);
+            super.doKnockback(target, source);
         }
     }
 
     @Override
-    public void onHitEntity(EntityHitResult entityHitResult) {
-        super.onHitEntity(entityHitResult);
-        if (!this.level().isClientSide()) {
-            this.level().playSound(null, entityHitResult.getEntity().getX(), entityHitResult.getEntity().getY(), entityHitResult.getEntity().getZ(),
+    protected void onHitEntity(EntityHitResult hit) {
+        super.onHitEntity(hit);
+        if (!this.level().isClientSide) {
+            this.level().playSound(null, hit.getEntity().getX(), hit.getEntity().getY(), hit.getEntity().getZ(),
                     ModSounds.TAPE_HIT.get(), SoundSource.HOSTILE, 1.0F, 1.0F);
+            ImpactProcedure.execute(this.level(), hit.getEntity().getX(), hit.getEntity().getY(), hit.getEntity().getZ());
         }
-        ImpactProcedure.execute(this.level(), entityHitResult.getEntity().getBlockX(), entityHitResult.getEntity().getBlockY(), entityHitResult.getEntity().getBlockZ());
     }
 
     @Override
-    public void onHitBlock(BlockHitResult blockHitResult) {
-        super.onHitBlock(blockHitResult);
-        if (!this.level().isClientSide()) {
-            this.level().playSound(null, blockHitResult.getBlockPos().getX(), blockHitResult.getBlockPos().getY(), blockHitResult.getBlockPos().getZ(),
+    protected void onHitBlock(BlockHitResult hit) {
+        super.onHitBlock(hit);
+        if (!this.level().isClientSide) {
+            this.level().playSound(null, hit.getBlockPos().getX(), hit.getBlockPos().getY(), hit.getBlockPos().getZ(),
                     ModSounds.TAPE_HIT.get(), SoundSource.HOSTILE, 1.0F, 1.0F);
+            ImpactProcedure.execute(this.level(), hit.getBlockPos().getX(), hit.getBlockPos().getY(), hit.getBlockPos().getZ());
         }
-        ImpactProcedure.execute(this.level(), blockHitResult.getBlockPos().getX(), blockHitResult.getBlockPos().getY(), blockHitResult.getBlockPos().getZ());
     }
 
     @Override
     public void tick() {
         super.tick();
-        if (this.inGround) {
-            this.discard();
-        }
+        if (this.inGround) this.discard();
     }
 
-    public static TapeEntity shoot(Level world, LivingEntity entity, RandomSource random, float power, double damage, int knockback) {
-        TapeEntity entityarrow = new TapeEntity(ModEntities.TAPE.get(), entity, world, null);
-        entityarrow.shoot(entity.getViewVector(1).x, entity.getViewVector(1).y, entity.getViewVector(1).z, power * 2, 0);
-        entityarrow.setSilent(true);
-        entityarrow.setCritArrow(false);
-        entityarrow.setBaseDamage(damage);
-        entityarrow.setKnockback(knockback);
-        world.addFreshEntity(entityarrow);
-        return entityarrow;
-    }
-
-    public static TapeEntity shoot(LivingEntity entity, LivingEntity target) {
-        TapeEntity entityarrow = new TapeEntity(ModEntities.TAPE.get(), entity, entity.level(), null);
-        double dx = target.getX() - entity.getX();
+    /** Разброс 6 — как у скелета на normal; урон 2 (было 3 при разбросе 12). */
+    public static void shoot(LivingEntity shooter, LivingEntity target) {
+        TapeEntity arrow = new TapeEntity(ModEntities.TAPE.get(), shooter, shooter.level());
+        double dx = target.getX() - shooter.getX();
         double dy = target.getY() + target.getEyeHeight() - 1.1;
-        double dz = target.getZ() - entity.getZ();
-        entityarrow.shoot(dx, dy - entityarrow.getY() + Math.hypot(dx, dz) * 0.2F, dz, 1f * 2, 12.0F);
-        entityarrow.setSilent(true);
-        entityarrow.setBaseDamage(3);
-        entityarrow.setKnockback(1);
-        entityarrow.setCritArrow(false);
-        entity.level().addFreshEntity(entityarrow);
-        return entityarrow;
+        double dz = target.getZ() - shooter.getZ();
+        arrow.shoot(dx, dy - arrow.getY() + Math.hypot(dx, dz) * 0.2, dz, 2.0F, 6.0F);
+        arrow.setSilent(true);
+        arrow.setCritArrow(false);
+        arrow.setBaseDamage(2.0);
+        arrow.setKnockback(1);
+        shooter.level().addFreshEntity(arrow);
     }
 }

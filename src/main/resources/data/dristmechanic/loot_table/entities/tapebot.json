@@ -2,12 +2,13 @@
   "type": "minecraft:entity",
   "pools": [
     {
-      "rolls": 15,
+      "rolls": { "type": "minecraft:uniform", "min": 2, "max": 3 },
+      "conditions": [{ "condition": "minecraft:killed_by_player" }],
       "entries": [
-        { "type": "minecraft:item", "name": "create:crushed_raw_copper", "weight": 8 },
-        { "type": "minecraft:item", "name": "create:crushed_raw_gold", "weight": 4 },
-        { "type": "minecraft:item", "name": "create:shaft", "weight": 6 },
-        { "type": "minecraft:item", "name": "create:cogwheel", "weight": 6 }
+        { "type": "minecraft:item", "name": "minecraft:redstone", "weight": 4,
+          "functions": [{ "function": "minecraft:enchanted_count_increase", "enchantment": "minecraft:looting", "count": { "type": "minecraft:uniform", "min": 0, "max": 1 } }] },
+        { "type": "minecraft:item", "name": "minecraft:iron_nugget", "weight": 4 },
+        { "type": "minecraft:item", "name": "minecraft:copper_ingot", "weight": 2 }
       ]
     }
   ]

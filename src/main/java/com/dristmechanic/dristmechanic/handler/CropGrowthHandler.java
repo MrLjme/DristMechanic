@@ -1,5 +1,6 @@
 package com.dristmechanic.dristmechanic.handler;
 
+import com.dristmechanic.dristmechanic.Config;
 import com.dristmechanic.dristmechanic.Dristmechanic;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Blocks;
@@ -14,12 +15,10 @@ public class CropGrowthHandler {
 
     @SubscribeEvent
     public static void onCropGrowPre(CropGrowEvent.Pre event) {
-        if (event.getLevel().isClientSide()) return;
-
+        if (!Config.CROPS_REQUIRE_WATER.get() || event.getLevel().isClientSide()) return;
         BlockPos pos = event.getPos();
-        BlockState belowState = event.getLevel().getBlockState(pos.below());
-
-        if (belowState.is(Blocks.FARMLAND) && belowState.getValue(FarmBlock.MOISTURE) == 0) {
+        BlockState below = event.getLevel().getBlockState(pos.below());
+        if (below.is(Blocks.FARMLAND) && below.getValue(FarmBlock.MOISTURE) == 0) {
             event.setResult(CropGrowEvent.Pre.Result.DO_NOT_GROW);
         }
     }

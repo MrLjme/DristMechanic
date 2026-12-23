@@ -1,6 +1,5 @@
 package com.dristmechanic.dristmechanic.handler;
 
-import net.minecraft.nbt.StringTag;
 import com.dristmechanic.dristmechanic.Config;
 import com.dristmechanic.dristmechanic.Dristmechanic;
 import net.minecraft.ChatFormatting;
@@ -31,47 +30,42 @@ import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 @EventBusSubscriber(modid = Dristmechanic.MODID)
 public class FarmManager {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Dristmechanic.MODID);
-    private static MinecraftServer serverInstance = null;
+    private static MinecraftServer serverInstance;
 
-    public static Map<ChunkPos, FarmData> getFarmsForLevel(ServerLevel level) {
-        FarmSavedData data = getData(level);
-        Map<ChunkPos, FarmData> result = new HashMap<>();
-        for (FarmData farm : data.getAllFarms()) {
-            result.put(farm.getMainChunk(), farm);
-        }
-        return result;
-    }
-
-    @SubscribeEvent
-    public static void onServerStarted(ServerStartedEvent e) {
-        serverInstance = e.getServer();
-    }
-
-    @SubscribeEvent
-    public static void onServerStopping(ServerStoppingEvent e) {
-        serverInstance = null;
-    }
+    @SubscribeEvent public static void onServerStarted(ServerStartedEvent e) { serverInstance = e.getServer(); }
+    @SubscribeEvent public static void onServerStopping(ServerStoppingEvent e) { serverInstance = null; }
 
     public static FarmSavedData getData(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(
                 new SavedData.Factory<>(FarmSavedData::new, FarmSavedData::load),
-                Dristmechanic.MODID + "_farms"
-        );
+                Dristmechanic.MODID + "_farms");
+    }
+
+    public static Collection<FarmData> getAllFarms(ServerLevel level) {
+        return getData(level).getAllFarms();
     }
 
     public static void onCropPlanted(ServerLevel level, BlockPos pos) {
-        ChunkPos chunkPos = new ChunkPos(pos);
+        if (CropScanningHandler.isChunkLocked(level, new ChunkPos(pos))) return;
         FarmSavedData data = getData(level);
-        FarmData farm = data.findOrCreateFarm(chunkPos);
-        if (farm != null) {
-            if (farm.isSpentCrop(pos) || farm.containsRawCrop(pos)) return;
+        FarmData farm = data.findOrCreateFarm(new ChunkPos(pos));
+        if (farm != null && !farm.isSpentCrop(pos) && !farm.containsRawCrop(pos)) {
             farm.addRawCrop(pos, level.getGameTime());
             farm.resetStabilityTimer();
             data.setDirty();
@@ -81,18 +75,14 @@ public class FarmManager {
     public static void onCropRemoved(ServerLevel level, BlockPos pos) {
         FarmSavedData data = getData(level);
         FarmData farm = data.getFarmByCrop(pos);
-        if (farm != null) {
-            if (farm.containsRawCrop(pos)) {
-                farm.removeRawCrop(pos);
-                data.setDirty();
-                int guiValue = farm.getGuiValue(level);
-                RaidManager.syncFarmData(level, farm, guiValue);
-                return;
-            }
-            if (farm.isSpentCrop(pos)) {
-                farm.removeSpentCrop(pos);
-                data.setDirty();
-            }
+        if (farm == null) return;
+        if (farm.containsRawCrop(pos)) {
+            farm.removeRawCrop(pos);
+            data.setDirty();
+            RaidManager.syncFarmData(level, farm, farm.getGuiValue(level));
+        } else if (farm.isSpentCrop(pos)) {
+            farm.removeSpentCrop(pos);
+            data.setDirty();
         }
     }
 
@@ -100,45 +90,30 @@ public class FarmManager {
     public static void onServerTick(ServerTickEvent.Post event) {
         if (serverInstance == null) return;
         for (ServerLevel level : serverInstance.getAllLevels()) {
-            FarmSavedData data = getData(level);
-            data.tick(level);
+            getData(level).tick(level);
         }
     }
 
-    public static Collection<FarmData> getAllFarms(ServerLevel level) {
-        return getData(level).getAllFarms();
-    }
-
     public static class FarmSavedData extends SavedData {
-
         private final Map<ChunkPos, FarmData> farms = new ConcurrentHashMap<>();
         private final Map<ChunkPos, ChunkPos> chunkToFarmOwner = new ConcurrentHashMap<>();
-
-        public FarmSavedData() {}
 
         public static FarmSavedData load(CompoundTag tag, HolderLookup.Provider provider) {
             FarmSavedData data = new FarmSavedData();
             ListTag list = tag.getList("farms", Tag.TAG_COMPOUND);
             for (int i = 0; i < list.size(); i++) {
-                CompoundTag farmTag = list.getCompound(i);
-                FarmData farm = FarmData.deserialize(farmTag);
-                if (farm != null) {
-                    data.farms.put(farm.getMainChunk(), farm);
-                    for (ChunkPos c : farm.getChunks()) {
-                        data.chunkToFarmOwner.put(c, farm.getMainChunk());
-                    }
-                }
+                FarmData farm = FarmData.deserialize(list.getCompound(i));
+                data.farms.put(farm.getMainChunk(), farm);
+                for (ChunkPos c : farm.getChunks()) data.chunkToFarmOwner.put(c, farm.getMainChunk());
             }
-            LOGGER.info("[FARM_MANAGER] Loaded {} farms from disk", data.farms.size());
+            LOGGER.info("[FARM] Loaded {} farms", data.farms.size());
             return data;
         }
 
         @Override
         public @NotNull CompoundTag save(@NotNull CompoundTag tag, @NotNull HolderLookup.Provider provider) {
             ListTag list = new ListTag();
-            for (FarmData farm : farms.values()) {
-                list.add(farm.serialize());
-            }
+            for (FarmData farm : farms.values()) list.add(farm.serialize());
             tag.put("farms", list);
             return tag;
         }
@@ -146,12 +121,10 @@ public class FarmManager {
         public FarmData findOrCreateFarm(ChunkPos startChunk) {
             ChunkPos existing = chunkToFarmOwner.get(startChunk);
             if (existing != null) return farms.get(existing);
-
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dz = -1; dz <= 1; dz++) {
                     if (dx == 0 && dz == 0) continue;
-                    ChunkPos neighbor = new ChunkPos(startChunk.x + dx, startChunk.z + dz);
-                    ChunkPos owner = chunkToFarmOwner.get(neighbor);
+                    ChunkPos owner = chunkToFarmOwner.get(new ChunkPos(startChunk.x + dx, startChunk.z + dz));
                     if (owner != null) {
                         FarmData farm = farms.get(owner);
                         farm.addChunk(startChunk);
@@ -161,25 +134,20 @@ public class FarmManager {
                     }
                 }
             }
-
-            FarmData newFarm = new FarmData(startChunk);
-            newFarm.addChunk(startChunk);
-            farms.put(startChunk, newFarm);
+            FarmData farm = new FarmData(startChunk);
+            farm.addChunk(startChunk);
+            farms.put(startChunk, farm);
             chunkToFarmOwner.put(startChunk, startChunk);
             setDirty();
-            LOGGER.info("[FARM_MANAGER] Creating new farm at chunk {}", startChunk);
-            return newFarm;
+            return farm;
         }
 
         public FarmData getFarmByCrop(BlockPos pos) {
-            ChunkPos cp = new ChunkPos(pos);
-            ChunkPos owner = chunkToFarmOwner.get(cp);
+            ChunkPos owner = chunkToFarmOwner.get(new ChunkPos(pos));
             return owner != null ? farms.get(owner) : null;
         }
 
-        public FarmData getFarmByMainChunk(ChunkPos mainChunk) {
-            return farms.get(mainChunk);
-        }
+        public FarmData getFarmByMainChunk(ChunkPos mainChunk) { return farms.get(mainChunk); }
 
         public void tick(ServerLevel level) {
             List<FarmData> toRemove = new ArrayList<>();
@@ -190,67 +158,43 @@ public class FarmManager {
                     toRemove.add(farm);
                 }
             }
-            if (!toRemove.isEmpty()) {
-                for (FarmData farm : toRemove) {
-                    for (ChunkPos c : farm.getChunks()) {
-                        chunkToFarmOwner.remove(c);
-                    }
-                    farms.remove(farm.getMainChunk());
-                }
-                setDirty();
+            for (FarmData farm : toRemove) {
+                for (ChunkPos c : farm.getChunks()) chunkToFarmOwner.remove(c);
+                farms.remove(farm.getMainChunk());
             }
+            if (!toRemove.isEmpty()) setDirty();
         }
 
-        public Collection<FarmData> getAllFarms() {
-            return farms.values();
-        }
+        public Collection<FarmData> getAllFarms() { return farms.values(); }
     }
 
     public static class FarmData {
-
-        private ChunkPos mainChunk;
+        private final ChunkPos mainChunk;
         private final Set<ChunkPos> chunks = new HashSet<>();
         private final Map<BlockPos, Long> rawCrops = new HashMap<>();
         private final Set<BlockPos> spentCrops = new HashSet<>();
-        private int accumulatedValue = 0;
-        private long stabilityTimer = 0;
+        /** UUID рейдовых мобов -> их ценность. Персистентно: рейд завершается и после рестарта. */
+        private final Map<UUID, Integer> raidMobs = new HashMap<>();
+
+        private int accumulatedValue;
+        private long stabilityTimer;
         private long raidCountdownEndTick = -1;
-        private boolean raidActive = false;
-        private boolean mobsSpawned = false;
-        private final Set<UUID> spawnedMobs = new HashSet<>();
-        private UUID hologramUUID = null;
-        private Vec3 farmCenter = null;
-        private int currentRaidValue = 0;
-        private int totalRaidValue = 0;
-        private int originalFarmValue = 0;
+        private boolean raidActive;
+        private boolean mobsSpawned;
+        private UUID hologramUUID;
+        private Vec3 farmCenter;
+        private int currentRaidValue;
+        private int totalRaidValue;
+        private int originalFarmValue;
         private long raidStartTime = -1;
 
-        public FarmData(ChunkPos mainChunk) {
-            this.mainChunk = mainChunk;
-        }
+        public FarmData(ChunkPos mainChunk) { this.mainChunk = mainChunk; }
 
-        public int getRawCropCount() {
-            return rawCrops.size();
-        }
-
-        public long getRaidCountdown() {
-            if (raidCountdownEndTick < 0) return 0;
-            return Math.max(0, raidCountdownEndTick);
-        }
-
-        public Set<BlockPos> getSpentCrops() {
-            return Collections.unmodifiableSet(spentCrops);
-        }
-
-        public Set<BlockPos> getRawCrops() {
-            return Collections.unmodifiableSet(rawCrops.keySet());
-        }
-
+        // ---------- сериализация ----------
         public CompoundTag serialize() {
             CompoundTag tag = new CompoundTag();
             tag.putInt("mainX", mainChunk.x);
             tag.putInt("mainZ", mainChunk.z);
-
             ListTag chunkList = new ListTag();
             for (ChunkPos c : chunks) {
                 CompoundTag ct = new CompoundTag();
@@ -259,19 +203,16 @@ public class FarmManager {
                 chunkList.add(ct);
             }
             tag.put("chunks", chunkList);
-
             ListTag rawList = new ListTag();
             for (Map.Entry<BlockPos, Long> e : rawCrops.entrySet()) {
                 CompoundTag rt = new CompoundTag();
-                BlockPos p = e.getKey();
-                rt.putInt("x", p.getX());
-                rt.putInt("y", p.getY());
-                rt.putInt("z", p.getZ());
+                rt.putInt("x", e.getKey().getX());
+                rt.putInt("y", e.getKey().getY());
+                rt.putInt("z", e.getKey().getZ());
                 rt.putLong("tick", e.getValue());
                 rawList.add(rt);
             }
             tag.put("rawCrops", rawList);
-
             ListTag spentList = new ListTag();
             for (BlockPos p : spentCrops) {
                 CompoundTag st = new CompoundTag();
@@ -281,23 +222,20 @@ public class FarmManager {
                 spentList.add(st);
             }
             tag.put("spentCrops", spentList);
-
+            ListTag mobList = new ListTag();
+            for (Map.Entry<UUID, Integer> e : raidMobs.entrySet()) {
+                CompoundTag mt = new CompoundTag();
+                mt.putString("u", e.getKey().toString());
+                mt.putInt("v", e.getValue());
+                mobList.add(mt);
+            }
+            tag.put("raidMobs", mobList);
             tag.putInt("accumulatedValue", accumulatedValue);
             tag.putLong("stabilityTimer", stabilityTimer);
             tag.putLong("raidCountdownEndTick", raidCountdownEndTick);
             tag.putBoolean("raidActive", raidActive);
             tag.putBoolean("mobsSpawned", mobsSpawned);
-
-            ListTag mobsList = new ListTag();
-            for (UUID u : spawnedMobs) {
-                mobsList.add(StringTag.valueOf(u.toString()));
-            }
-            tag.put("spawnedMobs", mobsList);
-
-            if (hologramUUID != null) {
-                tag.putUUID("hologramUUID", hologramUUID);
-            }
-
+            if (hologramUUID != null) tag.putUUID("hologramUUID", hologramUUID);
             if (farmCenter != null) {
                 CompoundTag center = new CompoundTag();
                 center.putDouble("x", farmCenter.x);
@@ -305,354 +243,260 @@ public class FarmManager {
                 center.putDouble("z", farmCenter.z);
                 tag.put("farmCenter", center);
             }
-
             tag.putInt("currentRaidValue", currentRaidValue);
             tag.putInt("totalRaidValue", totalRaidValue);
             tag.putInt("originalFarmValue", originalFarmValue);
             tag.putLong("raidStartTime", raidStartTime);
-
             return tag;
         }
 
         public static FarmData deserialize(CompoundTag tag) {
-            ChunkPos main = new ChunkPos(tag.getInt("mainX"), tag.getInt("mainZ"));
-            FarmData farm = new FarmData(main);
-
+            FarmData farm = new FarmData(new ChunkPos(tag.getInt("mainX"), tag.getInt("mainZ")));
             ListTag chunkList = tag.getList("chunks", Tag.TAG_COMPOUND);
             for (int i = 0; i < chunkList.size(); i++) {
                 CompoundTag ct = chunkList.getCompound(i);
                 farm.chunks.add(new ChunkPos(ct.getInt("x"), ct.getInt("z")));
             }
-
             ListTag rawList = tag.getList("rawCrops", Tag.TAG_COMPOUND);
             for (int i = 0; i < rawList.size(); i++) {
                 CompoundTag rt = rawList.getCompound(i);
-                farm.rawCrops.put(
-                        new BlockPos(rt.getInt("x"), rt.getInt("y"), rt.getInt("z")),
-                        rt.getLong("tick")
-                );
+                farm.rawCrops.put(new BlockPos(rt.getInt("x"), rt.getInt("y"), rt.getInt("z")), rt.getLong("tick"));
             }
-
             ListTag spentList = tag.getList("spentCrops", Tag.TAG_COMPOUND);
             for (int i = 0; i < spentList.size(); i++) {
                 CompoundTag st = spentList.getCompound(i);
                 farm.spentCrops.add(new BlockPos(st.getInt("x"), st.getInt("y"), st.getInt("z")));
             }
-
+            ListTag mobList = tag.getList("raidMobs", Tag.TAG_COMPOUND);
+            for (int i = 0; i < mobList.size(); i++) {
+                CompoundTag mt = mobList.getCompound(i);
+                try {
+                    farm.raidMobs.put(UUID.fromString(mt.getString("u")), mt.getInt("v"));
+                } catch (IllegalArgumentException ignored) {}
+            }
+            ListTag legacy = tag.getList("spawnedMobs", Tag.TAG_STRING);
+            for (int i = 0; i < legacy.size(); i++) {
+                try {
+                    farm.raidMobs.putIfAbsent(UUID.fromString(legacy.getString(i)), 0);
+                } catch (IllegalArgumentException ignored) {}
+            }
             farm.accumulatedValue = tag.getInt("accumulatedValue");
             farm.stabilityTimer = tag.getLong("stabilityTimer");
             farm.raidCountdownEndTick = tag.getLong("raidCountdownEndTick");
             farm.raidActive = tag.getBoolean("raidActive");
             farm.mobsSpawned = tag.getBoolean("mobsSpawned");
-
-            ListTag mobsList = tag.getList("spawnedMobs", Tag.TAG_STRING);
-            for (int i = 0; i < mobsList.size(); i++) {
-                try {
-                    farm.spawnedMobs.add(UUID.fromString(mobsList.getString(i)));
-                } catch (IllegalArgumentException ignored) {}
-            }
-
-            if (tag.hasUUID("hologramUUID")) {
-                farm.hologramUUID = tag.getUUID("hologramUUID");
-            }
-
+            if (tag.hasUUID("hologramUUID")) farm.hologramUUID = tag.getUUID("hologramUUID");
             if (tag.contains("farmCenter", Tag.TAG_COMPOUND)) {
-                CompoundTag center = tag.getCompound("farmCenter");
-                farm.farmCenter = new Vec3(
-                        center.getDouble("x"),
-                        center.getDouble("y"),
-                        center.getDouble("z")
-                );
+                CompoundTag c = tag.getCompound("farmCenter");
+                farm.farmCenter = new Vec3(c.getDouble("x"), c.getDouble("y"), c.getDouble("z"));
             }
-
             farm.currentRaidValue = tag.getInt("currentRaidValue");
             farm.totalRaidValue = tag.getInt("totalRaidValue");
             farm.originalFarmValue = tag.getInt("originalFarmValue");
             farm.raidStartTime = tag.getLong("raidStartTime");
-
             return farm;
         }
 
-        public void addChunk(ChunkPos chunk) {
-            chunks.add(chunk);
-        }
+        // ---------- культуры ----------
+        public void addChunk(ChunkPos chunk) { chunks.add(chunk); }
+        public Set<ChunkPos> getChunks() { return Collections.unmodifiableSet(chunks); }
+        public void addRawCrop(BlockPos pos, long tick) { rawCrops.put(pos, tick); }
+        public void removeRawCrop(BlockPos pos) { rawCrops.remove(pos); }
+        public boolean containsRawCrop(BlockPos pos) { return rawCrops.containsKey(pos); }
+        public boolean isSpentCrop(BlockPos pos) { return spentCrops.contains(pos); }
+        public void removeSpentCrop(BlockPos pos) { spentCrops.remove(pos); }
+        public void resetStabilityTimer() { stabilityTimer = 0; }
+        public Set<BlockPos> getSpentCrops() { return Collections.unmodifiableSet(spentCrops); }
+        public Set<BlockPos> getRawCrops() { return Collections.unmodifiableSet(rawCrops.keySet()); }
+        public int getRawCropCount() { return rawCrops.size(); }
+        public int getSpentCropCount() { return spentCrops.size(); }
 
-        public Set<ChunkPos> getChunks() {
-            return Collections.unmodifiableSet(chunks);
-        }
-
-        public void addRawCrop(BlockPos pos, long currentTick) {
-            rawCrops.put(pos, currentTick);
-        }
-
-        public void removeRawCrop(BlockPos pos) {
-            rawCrops.remove(pos);
-        }
-
-        public boolean containsRawCrop(BlockPos pos) {
-            return rawCrops.containsKey(pos);
-        }
-
-        public boolean isSpentCrop(BlockPos pos) {
-            return spentCrops.contains(pos);
-        }
-
-        public void removeSpentCrop(BlockPos pos) {
-            spentCrops.remove(pos);
-        }
-
-        public void resetStabilityTimer() {
-            stabilityTimer = 0;
-        }
-
-        public long getRaidCountdown(ServerLevel level) {
-            if (raidCountdownEndTick < 0) return 0;
-            return Math.max(0, raidCountdownEndTick - level.getGameTime());
-        }
-
+        // ---------- тик ----------
         public void tick(ServerLevel level) {
-
-            if (!level.isLoaded(mainChunk.getWorldPosition())) {
-                return;
-            }
+            if (!level.isLoaded(mainChunk.getWorldPosition())) return;
+            long now = level.getGameTime();
 
             if (raidActive) {
-                if (level.getGameTime() % 20 == 0) {
-                    int guiValue = getGuiValue(level);
-                    RaidManager.syncFarmData(level, this, guiValue);
-                    if (hologramUUID != null) {
-                        updateHologram(level);
-                    }
-
-                    if (level.getGameTime() - raidStartTime >= 2400L) {
-                        for (UUID mobUUID : new HashSet<>(spawnedMobs)) {
-                            Entity entity = level.getEntity(mobUUID);
-                            if (entity instanceof Mob mob && !mob.hasEffect(MobEffects.GLOWING)) {
-                                mob.addEffect(new MobEffectInstance(MobEffects.GLOWING, 999999, 0, false, false));
-                            }
-                        }
+                if (now % 20 == 0) {
+                    pruneMissingMobs(level);
+                    RaidManager.syncFarmData(level, this, getGuiValue(level));
+                    updateHologram(level);
+                    if (raidStartTime > 0 && now - raidStartTime >= Config.RAID_GLOW_DELAY_TICKS.get()) {
+                        applyGlowing(level);
                     }
                 }
-
-                if (raidStartTime > 0 && level.getGameTime() - raidStartTime >= 10 * 60 * 20L) {
-                    LOGGER.info("[FARM_TICK] 10 minutes passed, failing raid for farm {}", mainChunk);
-                    raidActive = false;
-                    mobsSpawned = false;
-
-                    for (UUID mobUUID : new HashSet<>(spawnedMobs)) {
-                        Entity mob = level.getEntity(mobUUID);
-                        if (mob != null) mob.discard();
-                    }
-                    spawnedMobs.clear();
-
-                    raidCountdownEndTick = level.getGameTime() + Config.RAID_COUNTDOWN_TICKS.get();
-                    lockAllChunks(level, level.getGameTime() + Config.RAID_COUNTDOWN_TICKS.get() + 24000L);
-
-                    RaidManager.onRaidScheduled(level, this, accumulatedValue);
-                    FarmManager.getData(level).setDirty();
+                if (mobsSpawned && raidMobs.isEmpty()) {
+                    finishRaid(level); // победа
                     return;
                 }
-
-                if (mobsSpawned && spawnedMobs.isEmpty()) {
-                    LOGGER.info("[FARM_TICK] All mobs dead, ending raid for farm {}", mainChunk);
+                if (raidStartTime > 0 && now - raidStartTime >= Config.RAID_TIMEOUT_TICKS.get()) {
+                    // Отступление: боты уходят, но ценность и культуры СОХРАНЯЮТСЯ — рейд вернётся после отсчёта.
                     raidActive = false;
                     mobsSpawned = false;
-                    accumulatedValue = 0;
-                    rawCrops.clear();
-                    spentCrops.clear();
-                    unlockAllChunks(level);
-                    removeHologram(level);
-                    RaidManager.onRaidComplete(level, this);
+                    for (UUID uuid : raidMobs.keySet()) {
+                        Entity e = level.getEntity(uuid);
+                        if (e != null) e.discard();
+                    }
+                    raidMobs.clear();
+                    resetRaidValues();
+                    raidCountdownEndTick = now + Config.RAID_COUNTDOWN_TICKS.get();
+                    lockAllChunks(level, now + Config.RAID_COUNTDOWN_TICKS.get() + 24000L);
+                    RaidManager.onRaidScheduled(level, this, accumulatedValue);
                     FarmManager.getData(level).setDirty();
                 }
                 return;
             }
 
-            if (level.getGameTime() % 20 == 0) {
-                int guiValue = getGuiValue(level);
-                RaidManager.syncFarmData(level, this, guiValue);
-                if (raidCountdownEndTick > 0 && hologramUUID != null) {
-                    updateHologram(level);
-                }
+            if (now % 20 == 0) {
+                RaidManager.syncFarmData(level, this, getGuiValue(level));
+                if (raidCountdownEndTick > 0) updateHologram(level);
             }
 
             if (raidCountdownEndTick > 0) {
-                long remaining = raidCountdownEndTick - level.getGameTime();
-                if (remaining <= 0) {
-                    startRaid(level);
-                    return;
-                }
+                if (now >= raidCountdownEndTick) startRaid(level);
                 return;
             }
 
-            if (!rawCrops.isEmpty()) {
-                stabilityTimer++;
-                if (stabilityTimer >= Config.STABILITY_DELAY_TICKS.get()) {
-                    extractValue(level);
-                }
+            if (!rawCrops.isEmpty() && ++stabilityTimer >= Config.STABILITY_DELAY_TICKS.get()) {
+                extractValue(level);
             }
         }
 
         public int getGuiValue(ServerLevel level) {
-            if (raidActive) {
-                return RaidManager.getDisplayValue(this);
-            }
+            if (raidActive) return RaidManager.getDisplayValue(this);
             int rawValue = 0;
             for (BlockPos pos : rawCrops.keySet()) {
-                BlockState state = level.getBlockState(pos);
-                rawValue += CropScanningHandler.getCropValue(state);
+                if (level.isLoaded(pos)) rawValue += CropScanningHandler.getCropValue(level.getBlockState(pos));
             }
             return accumulatedValue + rawValue;
         }
 
         private void extractValue(ServerLevel level) {
             int totalValue = 0;
-            Vec3 center = calculateCenter(level);
-            for (BlockPos pos : rawCrops.keySet()) {
-                BlockState state = level.getBlockState(pos);
-                int value = CropScanningHandler.getCropValue(state);
-                totalValue += value;
-                spentCrops.add(pos);
-            }
-            accumulatedValue += totalValue;
-            rawCrops.clear();
-            stabilityTimer = 0;
-
-            if (center != null) {
-                farmCenter = center;
-            }
-
-            LOGGER.info("[EXTRACT] Extracted {} value, total accumulated: {}, center: {}",
-                    totalValue, accumulatedValue, farmCenter);
-
-            if (accumulatedValue > 0 && raidCountdownEndTick <= 0) {
-                long countdown = Config.RAID_COUNTDOWN_TICKS.get();
-                raidCountdownEndTick = level.getGameTime() + countdown;
-                long lockDuration = countdown + 24000L;
-                lockAllChunks(level, level.getGameTime() + lockDuration);
-                spawnHologram(level);
-                RaidManager.onRaidScheduled(level, this, accumulatedValue);
-                FarmManager.getData(level).setDirty();
-            }
-        }
-
-        private Vec3 calculateCenter(ServerLevel level) {
-            if (rawCrops.isEmpty()) return null;
             double sumX = 0, sumY = 0, sumZ = 0;
             int count = 0;
-            for (BlockPos pos : rawCrops.keySet()) {
+            Iterator<Map.Entry<BlockPos, Long>> it = rawCrops.entrySet().iterator();
+            while (it.hasNext()) {
+                BlockPos pos = it.next().getKey();
+                if (!level.isLoaded(pos)) continue;
+                BlockState state = level.getBlockState(pos);
+                totalValue += CropScanningHandler.getCropValue(state);
+                spentCrops.add(pos);
                 sumX += pos.getX() + 0.5;
                 sumY += pos.getY();
                 sumZ += pos.getZ() + 0.5;
                 count++;
+                it.remove();
             }
-            if (count == 0) return null;
-            return new Vec3(sumX / count, sumY / count, sumZ / count);
-        }
+            stabilityTimer = 0;
+            if (count == 0) return;
+            farmCenter = new Vec3(sumX / count, sumY / count, sumZ / count);
+            accumulatedValue += totalValue;
 
-        private void spawnHologram(ServerLevel level) {
-            if (farmCenter == null) return;
-            Display.TextDisplay td = EntityType.TEXT_DISPLAY.create(level);
-            if (td != null) {
-                td.setPos(farmCenter.x, farmCenter.y + 1.0, farmCenter.z);
-                td.setNoGravity(true);
-                td.setInvulnerable(true);
-
-                Component comp;
-                if (raidActive) {
-                    long elapsed = level.getGameTime() - raidStartTime;
-                    long remainingTicks = Math.max(0, (10 * 60 * 20L) - elapsed);
-                    long seconds = remainingTicks / 20;
-                    long minutes = seconds / 60;
-                    long secs = seconds % 60;
-                    String timeStr = String.format("%02d:%02d", minutes, secs);
-                    comp = Component.literal(timeStr).withStyle(ChatFormatting.BLACK);
-                } else {
-                    long seconds = getRaidCountdown(level) / 20;
-                    long minutes = seconds / 60;
-                    long secs = seconds % 60;
-                    String timeStr = String.format("%02d:%02d", minutes, secs);
-                    comp = Component.literal(timeStr).withStyle(ChatFormatting.RED);
-                }
-
-                CompoundTag nbt = new CompoundTag();
-                td.saveWithoutId(nbt);
-                nbt.putString("text", Component.Serializer.toJson(comp, level.registryAccess()));
-                nbt.putString("billboard", "center");
-                nbt.putBoolean("see_through", true);
-                nbt.putInt("background", 0);
-
-                ListTag tags = new ListTag();
-                tags.add(StringTag.valueOf("my_holo"));
-                nbt.put("Tags", tags);
-
-                td.load(nbt);
-
-                level.addFreshEntity(td);
-                hologramUUID = td.getUUID();
-                LOGGER.info("[HOLOGRAM] Spawned TextDisplay at {}", farmCenter);
+            if (accumulatedValue > 0 && raidCountdownEndTick <= 0) {
+                long countdown = Config.RAID_COUNTDOWN_TICKS.get();
+                raidCountdownEndTick = level.getGameTime() + countdown;
+                lockAllChunks(level, level.getGameTime() + countdown + 24000L);
+                spawnHologram(level);
+                RaidManager.onRaidScheduled(level, this, accumulatedValue);
             }
+            FarmManager.getData(level).setDirty();
         }
 
-        private void updateHologram(ServerLevel level) {
-            if (hologramUUID == null) return;
-            Entity entity = level.getEntity(hologramUUID);
-            if (entity instanceof Display.TextDisplay td && td.isAlive()) {
-                Component comp;
-                if (raidActive) {
-                    long elapsed = level.getGameTime() - raidStartTime;
-                    long remainingTicks = Math.max(0, (10 * 60 * 20L) - elapsed);
-                    long seconds = remainingTicks / 20;
-                    long minutes = seconds / 60;
-                    long secs = seconds % 60;
-                    String timeStr = String.format("%02d:%02d", minutes, secs);
-                    comp = Component.literal(timeStr).withStyle(ChatFormatting.BLACK);
-                } else if (raidCountdownEndTick > 0) {
-                    long seconds = getRaidCountdown(level) / 20;
-                    long minutes = seconds / 60;
-                    long secs = seconds % 60;
-                    String timeStr = String.format("%02d:%02d", minutes, secs);
-                    comp = Component.literal(timeStr).withStyle(ChatFormatting.RED);
-                } else {
-                    return;
-                }
-
-                CompoundTag nbt = new CompoundTag();
-                td.saveWithoutId(nbt);
-                nbt.putString("text", Component.Serializer.toJson(comp, level.registryAccess()));
-                td.load(nbt);
-            }
-        }
-
-        private void removeHologram(ServerLevel level) {
-            if (hologramUUID == null) return;
-            Entity entity = level.getEntity(hologramUUID);
-            if (entity != null && entity.isAlive()) {
-                entity.discard();
-            }
-            hologramUUID = null;
-        }
-
-        public void cleanup(ServerLevel level) {
-            removeHologram(level);
-        }
-
+        // ---------- рейд ----------
         private void startRaid(ServerLevel level) {
             raidActive = true;
             mobsSpawned = false;
             raidStartTime = level.getGameTime();
-            LOGGER.info("[RAID_START] Starting raid for farm {} with value: {}", mainChunk, accumulatedValue);
-            RaidManager.executeRaid(level, this, accumulatedValue, farmCenter);
+            raidCountdownEndTick = -1;
+            if (originalFarmValue <= 0) originalFarmValue = accumulatedValue;
+            LOGGER.info("[RAID] start farm={} value={}", mainChunk, accumulatedValue);
+            if (!RaidManager.executeRaid(level, this, accumulatedValue, farmCenter)) {
+                raidActive = false;
+                raidStartTime = -1;
+                raidCountdownEndTick = level.getGameTime() + 600;
+            }
             FarmManager.getData(level).setDirty();
         }
 
+        public boolean startRaidNow(ServerLevel level) {
+            if (raidActive || accumulatedValue <= 0) return false;
+            startRaid(level);
+            return raidActive;
+        }
+
+        public void cancelRaid(ServerLevel level) {
+            finishRaid(level);
+        }
+
+        /** Победа (или админ-отмена): полный сброс фермы. */
+        private void finishRaid(ServerLevel level) {
+            raidActive = false;
+            mobsSpawned = false;
+            raidCountdownEndTick = -1;
+            raidStartTime = -1;
+            for (UUID uuid : raidMobs.keySet()) {
+                Entity entity = level.getEntity(uuid);
+                if (entity != null) entity.discard();
+            }
+            raidMobs.clear();
+            accumulatedValue = 0;
+            rawCrops.clear();
+            spentCrops.clear();
+            resetRaidValues();
+            unlockAllChunks(level);
+            removeHologram(level);
+            RaidManager.onRaidFinished(level, this);
+            FarmManager.getData(level).setDirty();
+            LOGGER.info("[RAID] finished farm={}", mainChunk);
+        }
+
+        private void pruneMissingMobs(ServerLevel level) {
+            Iterator<Map.Entry<UUID, Integer>> it = raidMobs.entrySet().iterator();
+            boolean changed = false;
+            while (it.hasNext()) {
+                Map.Entry<UUID, Integer> e = it.next();
+                Entity entity = level.getEntity(e.getKey());
+                // null может означать НЕЗАГРУЖЕННЫЙ чанк — не считаем такого моба мёртвым.
+                // Удаляем только загруженного и точно мёртвого (страховка; основное — событие смерти).
+                if (entity != null && !entity.isAlive()) {
+                    currentRaidValue = Math.max(0, currentRaidValue - e.getValue());
+                    it.remove();
+                    changed = true;
+                }
+            }
+            if (changed) FarmManager.getData(level).setDirty();
+        }
+
+        private void applyGlowing(ServerLevel level) {
+            for (UUID uuid : raidMobs.keySet()) {
+                if (level.getEntity(uuid) instanceof Mob mob && !mob.hasEffect(MobEffects.GLOWING)) {
+                    mob.addEffect(new MobEffectInstance(MobEffects.GLOWING, 200, 0, false, false));
+                }
+            }
+        }
+
+        public void addSpawnedMob(UUID uuid, int value) {
+            raidMobs.put(uuid, value);
+            mobsSpawned = true;
+        }
+
+        public void removeSpawnedMob(UUID uuid) {
+            Integer value = raidMobs.remove(uuid);
+            if (value != null) {
+                currentRaidValue = Math.max(0, currentRaidValue - value);
+            }
+        }
+
+        public int getSpawnedMobCount() { return raidMobs.size(); }
+
+        // ---------- чанки ----------
         private void lockAllChunks(ServerLevel level, long until) {
             int radius = Config.LOCKDOWN_RADIUS.get();
             for (ChunkPos farmChunk : chunks) {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        ChunkPos chunkPos = new ChunkPos(farmChunk.x + dx, farmChunk.z + dz);
-                        CropScanningHandler.lockChunk(level, chunkPos, until);
+                        CropScanningHandler.lockChunk(level, new ChunkPos(farmChunk.x + dx, farmChunk.z + dz), until);
                     }
                 }
             }
@@ -663,45 +507,78 @@ public class FarmManager {
             for (ChunkPos farmChunk : chunks) {
                 for (int dx = -radius; dx <= radius; dx++) {
                     for (int dz = -radius; dz <= radius; dz++) {
-                        ChunkPos chunkPos = new ChunkPos(farmChunk.x + dx, farmChunk.z + dz);
-                        CropScanningHandler.unlockChunk(level, chunkPos);
+                        CropScanningHandler.unlockChunk(level, new ChunkPos(farmChunk.x + dx, farmChunk.z + dz));
                     }
                 }
             }
         }
 
-        public boolean isEmpty() {
-            return rawCrops.isEmpty() && accumulatedValue == 0 && !raidActive && spawnedMobs.isEmpty();
+        private Component hologramText(ServerLevel level) {
+            long ticks = raidActive
+                    ? Math.max(0, Config.RAID_TIMEOUT_TICKS.get() - (level.getGameTime() - raidStartTime))
+                    : getRaidCountdown(level);
+            long seconds = ticks / 20;
+            String time = String.format("%02d:%02d", seconds / 60, seconds % 60);
+            return Component.literal(time).withStyle(raidActive ? ChatFormatting.GOLD : ChatFormatting.RED);
         }
 
+        private CompoundTag buildHologramNbt(Display.TextDisplay td, ServerLevel level) {
+            CompoundTag nbt = new CompoundTag();
+            td.saveWithoutId(nbt);
+            nbt.putString("text", Component.Serializer.toJson(hologramText(level), level.registryAccess()));
+            nbt.putString("billboard", "center");
+            nbt.putBoolean("see_through", true);
+            nbt.putInt("background", 0);
+            return nbt;
+        }
+
+        private void spawnHologram(ServerLevel level) {
+            if (farmCenter == null) return;
+            Display.TextDisplay td = EntityType.TEXT_DISPLAY.create(level);
+            if (td == null) return;
+            td.setPos(farmCenter.x, farmCenter.y + 1.0, farmCenter.z);
+            td.setNoGravity(true);
+            td.setInvulnerable(true);
+            td.addTag("dristmechanic_hologram");
+            td.load(buildHologramNbt(td, level));
+            level.addFreshEntity(td);
+            hologramUUID = td.getUUID();
+        }
+
+        private void updateHologram(ServerLevel level) {
+            if (hologramUUID == null) return;
+            if (level.getEntity(hologramUUID) instanceof Display.TextDisplay td && td.isAlive()) {
+                td.load(buildHologramNbt(td, level));
+            } else {
+                hologramUUID = null;
+                spawnHologram(level);
+            }
+        }
+
+        private void removeHologram(ServerLevel level) {
+            if (hologramUUID == null) return;
+            Entity entity = level.getEntity(hologramUUID);
+            if (entity != null && entity.isAlive()) entity.discard();
+            hologramUUID = null;
+        }
+
+        public void cleanup(ServerLevel level) { removeHologram(level); }
+
+        // ---------- геттеры ----------
+        public boolean isEmpty() { return rawCrops.isEmpty() && accumulatedValue == 0 && !raidActive && raidMobs.isEmpty(); }
         public boolean isRaidActive() { return raidActive; }
         public int getAccumulatedValue() { return accumulatedValue; }
         public ChunkPos getMainChunk() { return mainChunk; }
-        public void setAccumulatedValue(int value) { this.accumulatedValue = value; }
         public Vec3 getFarmCenter() { return farmCenter; }
-        public int getSpentCropCount() { return spentCrops.size(); }
-
-        public void addSpawnedMob(UUID mobUUID) {
-            spawnedMobs.add(mobUUID);
-            mobsSpawned = true;
+        public long getRaidCountdown(ServerLevel level) {
+            return raidCountdownEndTick < 0 ? 0 : Math.max(0, raidCountdownEndTick - level.getGameTime());
         }
-
-        public void removeSpawnedMob(UUID mobUUID) {
-            spawnedMobs.remove(mobUUID);
-        }
-
-        public int getSpawnedMobCount() { return spawnedMobs.size(); }
-
         public int getCurrentRaidValue() { return currentRaidValue; }
         public void setCurrentRaidValue(int v) { this.currentRaidValue = v; }
         public int getTotalRaidValue() { return totalRaidValue; }
         public void setTotalRaidValue(int v) { this.totalRaidValue = v; }
         public int getOriginalFarmValue() { return originalFarmValue; }
         public void setOriginalFarmValue(int v) { this.originalFarmValue = v; }
-        public void resetRaidValues() {
-            this.currentRaidValue = 0;
-            this.totalRaidValue = 0;
-            this.originalFarmValue = 0;
-        }
+        public void resetRaidValues() { currentRaidValue = 0; totalRaidValue = 0; originalFarmValue = 0; }
     }
 }

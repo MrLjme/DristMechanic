@@ -2,270 +2,181 @@ package com.dristmechanic.dristmechanic.handler;
 
 import com.dristmechanic.dristmechanic.Config;
 import com.dristmechanic.dristmechanic.Dristmechanic;
-import com.dristmechanic.dristmechanic.entity.*;
+import com.dristmechanic.dristmechanic.entity.AbstractBotEntity;
+import com.dristmechanic.dristmechanic.init.ModEntities;
 import com.dristmechanic.dristmechanic.network.RaidDataPayload;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.effect.MobEffects;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
-
-import static software.bernie.geckolib.GeckoLibConstants.LOGGER;
 
 @EventBusSubscriber(modid = Dristmechanic.MODID)
 public class RaidManager {
 
-    private static final Map<UUID, FarmOwner> mobToFarmMap = new ConcurrentHashMap<>();
-    private static final Map<ServerLevel, List<RaidSpawnTask>> activeSpawnTasks = new ConcurrentHashMap<>();
+    private static final Logger LOGGER = LoggerFactory.getLogger(Dristmechanic.MODID);
+    private static final Map<ResourceKey<Level>, List<RaidSpawnTask>> activeSpawnTasks = new ConcurrentHashMap<>();
 
-    private record FarmOwner(ServerLevel level, ChunkPos farmMainChunk) {}
+    @SubscribeEvent
+    public static void onServerStopping(ServerStoppingEvent event) {
+        activeSpawnTasks.clear();
+    }
 
+    // ---------- синхронизация ----------
     public static void syncFarmData(ServerLevel level, FarmManager.FarmData farm, int guiValue) {
-        boolean hasValue = guiValue > 0;
-        boolean raidActive = farm.isRaidActive();
-        int maxValue = raidActive ? farm.getOriginalFarmValue() : Config.MAX_CROP_VALUE.get();
-        syncToClients(level, farm, hasValue, guiValue, maxValue, raidActive);
+        boolean raid = farm.isRaidActive();
+        int max = raid ? Math.max(1, farm.getOriginalFarmValue()) : Config.MAX_CROP_VALUE.get();
+        ChunkPos id = farm.getMainChunk();
+        Vec3 center = farm.getFarmCenter();
+        double cx = center != null ? center.x : id.getMiddleBlockX() + 0.5;
+        double cz = center != null ? center.z : id.getMiddleBlockZ() + 0.5;
+        int countdown = (int) Math.min(Integer.MAX_VALUE, farm.getRaidCountdown(level));
+        double rangeSq = 160.0 * 160.0;
+        for (ServerPlayer player : level.players()) {
+            double dx = player.getX() - cx;
+            double dz = player.getZ() - cz;
+            if (dx * dx + dz * dz > rangeSq) continue;
+            PacketDistributor.sendToPlayer(player, new RaidDataPayload(
+                    id.x, id.z, cx, cz, guiValue > 0, guiValue, max, raid, countdown));
+        }
     }
 
     public static void onRaidScheduled(ServerLevel level, FarmManager.FarmData farm, int value) {
         farm.setOriginalFarmValue(value);
-        syncToClients(level, farm, false, value, Config.MAX_CROP_VALUE.get(), false);
+        syncFarmData(level, farm, value);
         FarmManager.getData(level).setDirty();
     }
 
-    public static void onRaidComplete(ServerLevel level, FarmManager.FarmData farm) {
-        farm.resetRaidValues();
-        syncToClients(level, farm, false, 0, Config.MAX_CROP_VALUE.get(), false);
+    public static void onRaidFinished(ServerLevel level, FarmManager.FarmData farm) {
+        syncFarmData(level, farm, 0);
         FarmManager.getData(level).setDirty();
     }
 
     public static int getDisplayValue(FarmManager.FarmData farm) {
-        int currentRaidValue = farm.getCurrentRaidValue();
-        int originalValue = farm.getOriginalFarmValue();
-        int totalRaidValue = farm.getTotalRaidValue();
-
-        if (currentRaidValue <= 0) return 0;
-        if (totalRaidValue > 0 && originalValue > 0) {
-            double ratio = (double) currentRaidValue / totalRaidValue;
-            int displayValue = (int) Math.ceil(originalValue * ratio);
-            return Math.max(1, displayValue);
+        int current = farm.getCurrentRaidValue();
+        int original = farm.getOriginalFarmValue();
+        int total = farm.getTotalRaidValue();
+        if (current <= 0) return 0;
+        if (total > 0 && original > 0) {
+            return Math.max(1, (int) Math.ceil(original * ((double) current / total)));
         }
-        return Math.max(1, currentRaidValue);
+        return Math.max(1, current);
     }
 
+    // ---------- смерть рейдового моба ----------
     @SubscribeEvent
     public static void onMobDeath(LivingDeathEvent event) {
-        if (event.getEntity().level().isClientSide()) return;
-        ServerLevel level = (ServerLevel) event.getEntity().level();
-        UUID mobUUID = event.getEntity().getUUID();
-        FarmOwner owner = mobToFarmMap.remove(mobUUID);
-        if (owner == null) return;
-
-        FarmManager.FarmData farm = FarmManager.getData(level).getFarmByMainChunk(owner.farmMainChunk());
+        if (!(event.getEntity() instanceof AbstractBotEntity bot) || bot.level().isClientSide) return;
+        CompoundTag data = bot.getPersistentData();
+        if (!data.contains(AbstractBotEntity.TAG_FARM_CHUNK)) return;
+        ServerLevel level = (ServerLevel) bot.level();
+        FarmManager.FarmData farm = FarmManager.getData(level)
+                .getFarmByMainChunk(new ChunkPos(data.getLong(AbstractBotEntity.TAG_FARM_CHUNK)));
         if (farm == null) return;
-
-        farm.removeSpawnedMob(mobUUID);
-        int mobValue = calculateMobValue(event.getEntity());
-        int current = farm.getCurrentRaidValue() - mobValue;
-        current = Math.max(0, current);
-        farm.setCurrentRaidValue(current);
-
-        int displayValue = getDisplayValue(farm);
-        syncToClients(level, farm, false, displayValue, Config.MAX_CROP_VALUE.get(), farm.isRaidActive());
+        farm.removeSpawnedMob(bot.getUUID());
+        syncFarmData(level, farm, getDisplayValue(farm));
         FarmManager.getData(level).setDirty();
     }
 
-    private static int calculateMobValue(net.minecraft.world.entity.Entity mob) {
-        if (mob instanceof FarmbotEntity) return 100;
-        if (mob instanceof HaybotEntity) return 20;
-        if (mob instanceof RedTapebotEntity) return 15;
-        if (mob instanceof TapebotEntity) return 10;
-        if (mob instanceof TotebotEntity) return 5;
+    public static int mobValue(EntityType<?> type) {
+        if (type == ModEntities.FARMBOT.get()) return 100;
+        if (type == ModEntities.HAYBOT.get()) return 20;
+        if (type == ModEntities.RED_TAPEBOT.get()) return 15;
+        if (type == ModEntities.TAPEBOT.get()) return 10;
+        if (type == ModEntities.TOTEBOT.get()) return 5;
         return 1;
     }
 
-    private static int calculateMobValue(Enemy enemy) {
-        if (enemy.entityId.contains("farmbot")) return 100;
-        if (enemy.entityId.contains("haybot")) return 20;
-        if (enemy.entityId.contains("red_tapebot")) return 15;
-        if (enemy.entityId.contains("tapebot")) return 10;
-        if (enemy.entityId.contains("totebot")) return 5;
-        return 1;
-    }
-
-    public static List<BlockPos> findRaidSpawnPointsClose(ServerLevel level, Vec3 center, int max) {
-        List<BlockPos> res = new ArrayList<>();
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        for (int i = 0; i < max; i++) {
-            double angle = rnd.nextDouble() * 2 * Math.PI;
-            double distance = rnd.nextDouble(8, 20);
-            int tX = (int)(center.x + Math.cos(angle) * distance);
-            int tZ = (int)(center.z + Math.sin(angle) * distance);
-            BlockPos sp = findClosestValidSpawn(level, tX, tZ, (int)center.y);
-            if (sp != null) res.add(sp);
-        }
-        return res;
-    }
-
-    public static void executeRaid(ServerLevel level, FarmManager.FarmData farm, int farmValue, Vec3 farmCenter) {
-        Vec3 center = farmCenter != null ? farmCenter : new Vec3(0, 64, 0);
+    // ---------- запуск рейда ----------
+    public static boolean executeRaid(ServerLevel level, FarmManager.FarmData farm, int farmValue, Vec3 farmCenter) {
+        Vec3 center = farmCenter != null ? farmCenter
+                : new Vec3(farm.getMainChunk().getMiddleBlockX() + 0.5, 64, farm.getMainChunk().getMiddleBlockZ() + 0.5);
         int raidLevel = getRaidLevel(farmValue);
         int playerCount = level.players().size();
         int budget = calculateBudget(raidLevel, farmValue, playerCount);
 
-        LOGGER.info("[EXECUTE_RAID] farmValue={}, raidLevel={}, playerCount={}, budget={}, center={}",
-                farmValue, raidLevel, playerCount, budget, center);
+        List<Enemy> enemies = new ArrayList<>();
+        SpawnGroup guaranteed = getGuaranteedSpawn(raidLevel);
+        if (guaranteed != null) enemies.addAll(guaranteed.enemies());
+        for (SpawnGroup group : selectBudgetGroups(budget, raidLevel)) enemies.addAll(group.enemies());
 
-        SpawnGroup guaranteedGroup = getGuaranteedSpawn(raidLevel);
-        List<SpawnGroup> budgetGroups = selectBudgetGroups(budget, raidLevel);
-        List<Enemy> allGeneratedEnemies = new ArrayList<>();
-
-        if (guaranteedGroup != null) {
-            allGeneratedEnemies.addAll(guaranteedGroup.enemies);
-        } else {
-            LOGGER.warn("[EXECUTE_RAID] No guaranteed group for level {}", raidLevel);
-        }
-        for (SpawnGroup bg : budgetGroups) {
-            allGeneratedEnemies.addAll(bg.enemies);
-        }
-        if (allGeneratedEnemies.isEmpty()) {
-            LOGGER.warn("[EXECUTE_RAID] No enemies generated, aborting");
-            return;
-        }
-
-        List<String> allMobIds = new ArrayList<>();
-        for (Enemy e : allGeneratedEnemies) {
-            for (int i = 0; i < e.qty; i++) {
-                allMobIds.add(e.entityId);
+        List<EntityType<?>> mobTypes = new ArrayList<>();
+        for (Enemy e : enemies) {
+            ResourceLocation id = ResourceLocation.tryParse(e.entityId());
+            if (id == null) continue;
+            EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null);
+            if (type == null) {
+                LOGGER.warn("[RAID] Unknown entity id in config: {}", e.entityId());
+                continue;
             }
+            for (int i = 0; i < e.qty(); i++) mobTypes.add(type);
         }
-        Collections.shuffle(allMobIds);
-
-        int totalMobs = allMobIds.size();
-        if (totalMobs == 0) {
-            LOGGER.warn("[EXECUTE_RAID] No enemies generated, aborting");
-            return;
+        if (mobTypes.isEmpty()) {
+            LOGGER.warn("[RAID] No valid enemies for level {}, aborting", raidLevel);
+            return false;
         }
+        Collections.shuffle(mobTypes);
 
         int totalRaidValue = 0;
-        for (String entityId : allMobIds) {
-            Enemy tempEnemy = new Enemy(entityId, 1);
-            totalRaidValue += calculateMobValue(tempEnemy);
-        }
-
+        for (EntityType<?> type : mobTypes) totalRaidValue += mobValue(type);
         farm.setCurrentRaidValue(totalRaidValue);
         farm.setTotalRaidValue(totalRaidValue);
 
-        LOGGER.info("[EXECUTE_RAID] Total raid value: {}, total mobs: {}", totalRaidValue, totalMobs);
-
-        int desiredSpawnPoints = Math.max(15, Math.min(60, totalMobs / 3));
-        List<BlockPos> spawnPoints = findRaidSpawnPoints(level, center, desiredSpawnPoints);
+        int desiredPoints = Mth.clamp(mobTypes.size() / 3, 8, 40);
+        List<BlockPos> spawnPoints = findRaidSpawnPoints(level, center, desiredPoints, 32, 65);
+        if (spawnPoints.isEmpty()) spawnPoints = findRaidSpawnPoints(level, center, desiredPoints, 8, 20);
         if (spawnPoints.isEmpty()) {
-            spawnPoints = findRaidSpawnPointsClose(level, center, desiredSpawnPoints);
+            LOGGER.warn("[RAID] No valid spawn points near {}, aborting", center);
+            farm.resetRaidValues();
+            return false;
         }
 
-        int batchSize = Math.min(100, allMobIds.size());
-        List<String> firstBatch = new ArrayList<>(allMobIds.subList(0, batchSize));
-        allMobIds.subList(0, batchSize).clear();
+        int batchSize = Math.min(100, mobTypes.size());
+        List<EntityType<?>> firstBatch = new ArrayList<>(mobTypes.subList(0, batchSize));
+        mobTypes.subList(0, batchSize).clear();
 
         RaidSpawnTask task = new RaidSpawnTask();
-        task.remainingMobs = allMobIds;
+        task.remainingMobs = mobTypes;
         task.spawnPoints = spawnPoints;
         task.center = center;
         task.farmMainChunk = farm.getMainChunk();
-        activeSpawnTasks.computeIfAbsent(level, k -> new ArrayList<>()).add(task);
+        activeSpawnTasks.computeIfAbsent(level.dimension(), k -> new ArrayList<>()).add(task);
 
         spawnBatch(level, firstBatch, spawnPoints, center, farm);
-
-        int originalValue = farm.getOriginalFarmValue();
-        double scaleFactor = originalValue > 0 && totalRaidValue > 0
-                ? (double) originalValue / totalRaidValue : 1.0;
-        int displayValue = (int) Math.round(totalRaidValue * scaleFactor);
-        syncToClients(level, farm, true, displayValue, Config.MAX_CROP_VALUE.get(), true);
+        syncFarmData(level, farm, getDisplayValue(farm));
         FarmManager.getData(level).setDirty();
+        LOGGER.info("[RAID] level={} budget={} players={} mobs={} value={}",
+                raidLevel, budget, playerCount, totalRaidValue, farmValue);
+        return true;
     }
 
-    public static List<BlockPos> findRaidSpawnPoints(ServerLevel level, Vec3 center, int max) {
-        List<BlockPos> res = new ArrayList<>();
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        for (int i = 0; i < max; i++) {
-            double angle = rnd.nextDouble() * 2 * Math.PI;
-            double distance = rnd.nextDouble(32, 65);
-            int tX = (int)(center.x + Math.cos(angle) * distance);
-            int tZ = (int)(center.z + Math.sin(angle) * distance);
-            BlockPos sp = findClosestValidSpawn(level, tX, tZ, (int)center.y);
-            if (sp != null) res.add(sp);
-        }
-        return res;
-    }
-
-    private static BlockPos findClosestValidSpawn(ServerLevel level, int x, int z, int tY) {
-        int minY = level.getMinBuildHeight();
-        int maxY = level.getMaxBuildHeight();
-        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-        for (int o = 0; o < 48; o++) {
-            int yU = tY + o;
-            if (yU < maxY) {
-                m.set(x, yU, z);
-                if (isValidSpawn(level, m)) return m.immutable();
-            }
-            if (o > 0) {
-                int yD = tY - o;
-                if (yD >= minY) {
-                    m.set(x, yD, z);
-                    if (isValidSpawn(level, m)) return m.immutable();
-                }
-            }
-        }
-        return null;
-    }
-
-    private static boolean isValidSpawn(ServerLevel level, BlockPos p) {
-        if (!level.isLoaded(p)) return false;
-        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
-        for (int x = -1; x <= 1; x++)
-            for (int y = 0; y <= 2; y++)
-                for (int z = -1; z <= 1; z++) {
-                    m.set(p.getX() + x, p.getY() + y, p.getZ() + z);
-                    net.minecraft.world.level.block.state.BlockState s = level.getBlockState(m);
-                    if (!s.getCollisionShape(level, m).isEmpty() || !s.getFluidState().isEmpty()) return false;
-                }
-        m.set(p.getX(), p.getY() - 1, p.getZ());
-        return !level.getBlockState(m).getCollisionShape(level, m).isEmpty();
-    }
-
-    public static void syncToClients(ServerLevel level, FarmManager.FarmData farm,
-                                     boolean active, int current, int max, boolean raidActive) {
-        ChunkPos farmId = farm.getMainChunk();
-        Vec3 center = farm.getFarmCenter();
-        double cx = center != null ? center.x : farmId.getMiddleBlockX() + 0.5;
-        double cz = center != null ? center.z : farmId.getMiddleBlockZ() + 0.5;
-        int syncRangeSq = 160 * 160;
-
-        for (ServerPlayer player : level.players()) {
-            double dx = player.getX() - cx;
-            double dz = player.getZ() - cz;
-            if (dx * dx + dz * dz > syncRangeSq) continue;
-            PacketDistributor.sendToPlayer(player, new RaidDataPayload(
-                    farmId.x, farmId.z, cx, cz, active, current, max, raidActive));
-        }
-    }
-
+    // ---------- волны ----------
     @SubscribeEvent
     public static void onServerTick(ServerTickEvent.Post event) {
         for (ServerLevel level : event.getServer().getAllLevels()) {
@@ -274,70 +185,100 @@ public class RaidManager {
     }
 
     private static void tickSpawnTasks(ServerLevel level) {
-        List<RaidSpawnTask> tasks = activeSpawnTasks.get(level);
+        List<RaidSpawnTask> tasks = activeSpawnTasks.get(level.dimension());
         if (tasks == null || tasks.isEmpty()) return;
-
         Iterator<RaidSpawnTask> it = tasks.iterator();
         while (it.hasNext()) {
             RaidSpawnTask task = it.next();
-            if (!level.isLoaded(task.farmMainChunk.getWorldPosition())) {
-                continue;
-            }
-
+            if (!level.isLoaded(task.farmMainChunk.getWorldPosition())) continue;
             FarmManager.FarmData farm = FarmManager.getData(level).getFarmByMainChunk(task.farmMainChunk);
             if (farm == null || !farm.isRaidActive()) {
                 it.remove();
                 continue;
             }
-
-            int aliveMobs = farm.getSpawnedMobCount();
-
-            if (aliveMobs <= 50 && !task.remainingMobs.isEmpty()) {
-                int batchSize = Math.min(100, task.remainingMobs.size());
-                List<String> nextBatch = new ArrayList<>(task.remainingMobs.subList(0, batchSize));
-                task.remainingMobs.subList(0, batchSize).clear();
-
-                spawnBatch(level, nextBatch, task.spawnPoints, task.center, farm);
+            int alive = farm.getSpawnedMobCount();
+            if (alive <= 50 && !task.remainingMobs.isEmpty()) {
+                int batch = Math.min(100, task.remainingMobs.size());
+                List<EntityType<?>> next = new ArrayList<>(task.remainingMobs.subList(0, batch));
+                task.remainingMobs.subList(0, batch).clear();
+                spawnBatch(level, next, task.spawnPoints, task.center, farm);
             }
-
-            if (task.remainingMobs.isEmpty() && aliveMobs == 0) {
-                it.remove();
-            }
+            if (task.remainingMobs.isEmpty() && alive == 0) it.remove();
         }
+        if (tasks.isEmpty()) activeSpawnTasks.remove(level.dimension());
     }
 
-    private static void spawnBatch(ServerLevel level, List<String> mobIds, List<BlockPos> spawnPoints, Vec3 center, FarmManager.FarmData farm) {
-        if (spawnPoints.isEmpty() || mobIds.isEmpty()) return;
-        ThreadLocalRandom rnd = ThreadLocalRandom.current();
-        BlockPos centerPos = new BlockPos((int)center.x, (int)center.y, (int)center.z);
-
-        for (String entityId : mobIds) {
-            ResourceLocation location = ResourceLocation.tryParse(entityId);
-            if (location == null) continue;
-            EntityType<?> entityType = BuiltInRegistries.ENTITY_TYPE.getOptional(location).orElse(null);
-            if (entityType == null) continue;
-
-            BlockPos pos = spawnPoints.get(rnd.nextInt(spawnPoints.size()));
-            Mob mob = (Mob) entityType.create(level);
-            if (mob == null) continue;
-
-            mob.moveTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, rnd.nextFloat() * 360F, 0);
+    private static void spawnBatch(ServerLevel level, List<EntityType<?>> types, List<BlockPos> points,
+                                   Vec3 center, FarmManager.FarmData farm) {
+        if (points.isEmpty() || types.isEmpty()) return;
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        BlockPos centerPos = BlockPos.containing(center);
+        for (EntityType<?> type : types) {
+            Entity created = type.create(level);
+            if (!(created instanceof Mob mob)) continue;
+            BlockPos pos = points.get(random.nextInt(points.size()));
+            mob.moveTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, random.nextFloat() * 360F, 0);
+            mob.finalizeSpawn(level, level.getCurrentDifficultyAt(pos), MobSpawnType.EVENT, null);
             mob.setPersistenceRequired();
-            UUID mobUUID = mob.getUUID();
-            farm.addSpawnedMob(mobUUID);
-            mobToFarmMap.put(mobUUID, new FarmOwner(level, farm.getMainChunk()));
-
-            if (mob instanceof TotebotEntity totebot) totebot.setRaidTarget(centerPos);
-            else if (mob instanceof FarmbotEntity farmbot) farmbot.setRaidTarget(centerPos);
-            else if (mob instanceof HaybotEntity haybot) haybot.setRaidTarget(centerPos);
-            else if (mob instanceof TapebotEntity tapebot) tapebot.setRaidTarget(centerPos);
-            else if (mob instanceof RedTapebotEntity redTapebot) redTapebot.setRaidTarget(centerPos);
-
+            int value = mobValue(type);
+            mob.getPersistentData().putLong(AbstractBotEntity.TAG_FARM_CHUNK, farm.getMainChunk().toLong());
+            mob.getPersistentData().putInt(AbstractBotEntity.TAG_RAID_VALUE, value);
+            if (mob instanceof AbstractBotEntity bot) bot.setRaidTarget(centerPos);
+            farm.addSpawnedMob(mob.getUUID(), value);
             level.addFreshEntity(mob);
         }
         FarmManager.getData(level).setDirty();
     }
 
+    // ---------- точки спавна ----------
+    private static List<BlockPos> findRaidSpawnPoints(ServerLevel level, Vec3 center, int max, double minDist, double maxDist) {
+        List<BlockPos> result = new ArrayList<>();
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        for (int i = 0; i < max; i++) {
+            double angle = random.nextDouble() * 2 * Math.PI;
+            double distance = random.nextDouble(minDist, maxDist);
+            int x = (int) (center.x + Math.cos(angle) * distance);
+            int z = (int) (center.z + Math.sin(angle) * distance);
+            BlockPos pos = findClosestValidSpawn(level, x, z, (int) center.y);
+            if (pos != null) result.add(pos);
+        }
+        return result;
+    }
+
+    private static BlockPos findClosestValidSpawn(ServerLevel level, int x, int z, int y) {
+        int minY = level.getMinBuildHeight();
+        int maxY = level.getMaxBuildHeight();
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+        for (int o = 0; o < 48; o++) {
+            if (y + o < maxY) {
+                m.set(x, y + o, z);
+                if (isValidSpawn(level, m)) return m.immutable();
+            }
+            if (o > 0 && y - o >= minY) {
+                m.set(x, y - o, z);
+                if (isValidSpawn(level, m)) return m.immutable();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isValidSpawn(ServerLevel level, BlockPos p) {
+        if (!level.isLoaded(p)) return false;
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+        for (int x = -1; x <= 1; x++) {
+            for (int y = 0; y <= 2; y++) {
+                for (int z = -1; z <= 1; z++) {
+                    m.set(p.getX() + x, p.getY() + y, p.getZ() + z);
+                    var state = level.getBlockState(m);
+                    if (!state.getCollisionShape(level, m).isEmpty() || !state.getFluidState().isEmpty()) return false;
+                }
+            }
+        }
+        m.set(p.getX(), p.getY() - 1, p.getZ());
+        return !level.getBlockState(m).getCollisionShape(level, m).isEmpty();
+    }
+
+    // ---------- бюджет/уровень (как в оригинале) ----------
     private static int getRaidLevel(int farmValue) {
         List<? extends Integer> thresholds = Config.LEVEL_THRESHOLDS.get();
         int level = 0;
@@ -351,141 +292,100 @@ public class RaidManager {
     private static int calculateBudget(int levelIndex, int farmValue, int playerCount) {
         if (levelIndex < 1) return 0;
         List<? extends Integer> thresholds = Config.LEVEL_THRESHOLDS.get();
-        List<? extends Integer> minBudgets = Config.MIN_BUDGET.get();
-        List<? extends Integer> maxBudgets = Config.MAX_BUDGET.get();
+        List<? extends Integer> mins = Config.MIN_BUDGET.get();
+        List<? extends Integer> maxs = Config.MAX_BUDGET.get();
         List<? extends Double> multipliers = Config.PLAYER_MULTIPLIERS.get();
-        int maxCropValue = Config.MAX_CROP_VALUE.get();
-
-        if (levelIndex > thresholds.size() || levelIndex > minBudgets.size() || levelIndex > maxBudgets.size())
-            return 0;
+        if (levelIndex > thresholds.size() || levelIndex > mins.size() || levelIndex > maxs.size()) return 0;
 
         int currentMin = thresholds.get(levelIndex - 1);
-        int nextMin = (levelIndex < thresholds.size()) ? thresholds.get(levelIndex) : maxCropValue;
+        int nextMin = levelIndex < thresholds.size() ? thresholds.get(levelIndex) : Config.MAX_CROP_VALUE.get();
+        float progress = nextMin > currentMin
+                ? Mth.clamp((float) (farmValue - currentMin) / (nextMin - currentMin), 0F, 1F) : 1F;
 
-        float progress = 1.0f;
-        if (nextMin > currentMin) {
-            progress = (float)(farmValue - currentMin) / (float)(nextMin - currentMin);
-            progress = Math.max(0.0f, Math.min(1.0f, progress));
-        }
-
-        float multiplier = 1.0f;
-        if (playerCount == 1 && multipliers.size() > 0) multiplier = multipliers.get(0).floatValue();
+        float multiplier = 1F;
+        if (playerCount == 1 && !multipliers.isEmpty()) multiplier = multipliers.get(0).floatValue();
         else if (playerCount == 2 && multipliers.size() > 1) multiplier = multipliers.get(1).floatValue();
         else if (playerCount >= 3 && multipliers.size() > 2) multiplier = multipliers.get(2).floatValue();
 
-        int min = minBudgets.get(levelIndex - 1);
-        int max = maxBudgets.get(levelIndex - 1);
+        int min = mins.get(levelIndex - 1);
+        int max = maxs.get(levelIndex - 1);
         return Math.round(((max - min) * progress) + (min * multiplier));
     }
 
     private static SpawnGroup getGuaranteedSpawn(int levelIndex) {
-        List<? extends String> spawns = Config.GUARANTEED_SPAWNS.get();
         String prefix = levelIndex + ":";
-        for (String spawn : spawns) {
-            if (spawn.startsWith(prefix)) {
-                String data = spawn.substring(prefix.length());
-                if (data.startsWith("random:")) {
-                    data = data.substring(7);
-                    String[] options = data.split("\\|");
-                    ThreadLocalRandom rnd = ThreadLocalRandom.current();
-                    String chosen = options[rnd.nextInt(options.length)];
-                    return parseSpawnGroup(chosen, 0, 0);
-                } else {
-                    return parseSpawnGroup(data, 0, 0);
-                }
+        for (String spawn : Config.GUARANTEED_SPAWNS.get()) {
+            if (!spawn.startsWith(prefix)) continue;
+            String data = spawn.substring(prefix.length());
+            if (data.startsWith("random:")) {
+                String[] options = data.substring(7).split("\\|");
+                data = options[ThreadLocalRandom.current().nextInt(options.length)];
             }
+            return parseSpawnGroup(data, 0, 0);
         }
         return null;
     }
 
     private static List<SpawnGroup> selectBudgetGroups(int budget, int levelIndex) {
         List<SpawnGroup> selected = new ArrayList<>();
-        List<SpawnGroup> available = getBudgetGroupsForLevel(levelIndex);
+        List<SpawnGroup> available = new ArrayList<>();
+        String prefix = levelIndex + ":";
+        for (String entry : Config.BUDGET_GROUPS.get()) {
+            if (!entry.startsWith(prefix)) continue;
+            String data = entry.substring(prefix.length());
+            int first = data.indexOf(':');
+            int second = data.indexOf(':', first + 1);
+            if (first <= 0 || second <= first) continue;
+            try {
+                int cost = Integer.parseInt(data.substring(0, first));
+                int weight = Integer.parseInt(data.substring(first + 1, second));
+                SpawnGroup group = parseSpawnGroup(data.substring(second + 1), cost, weight);
+                if (group != null) available.add(group);
+            } catch (NumberFormatException ignored) {}
+        }
         int remaining = budget;
         ThreadLocalRandom random = ThreadLocalRandom.current();
-
         while (remaining > 0) {
             List<SpawnGroup> affordable = new ArrayList<>();
-            for (SpawnGroup g : available) if (g.cost <= remaining) affordable.add(g);
-            if (affordable.isEmpty()) break;
-
             int totalWeight = 0;
-            for (SpawnGroup g : affordable) totalWeight += g.weight;
-            if (totalWeight <= 0) break;
-
+            for (SpawnGroup g : available) {
+                if (g.cost() <= remaining) {
+                    affordable.add(g);
+                    totalWeight += g.weight();
+                }
+            }
+            if (affordable.isEmpty() || totalWeight <= 0) break;
             int roll = random.nextInt(totalWeight);
             SpawnGroup chosen = affordable.get(0);
             for (SpawnGroup g : affordable) {
-                roll -= g.weight;
+                roll -= g.weight();
                 if (roll < 0) { chosen = g; break; }
             }
             selected.add(chosen);
-            remaining -= chosen.cost;
+            remaining -= chosen.cost();
         }
         return selected;
     }
 
-    private static List<SpawnGroup> getBudgetGroupsForLevel(int levelIndex) {
-        List<SpawnGroup> groups = new ArrayList<>();
-        List<? extends String> budgetGroups = Config.BUDGET_GROUPS.get();
-        String prefix = levelIndex + ":";
-        for (String entry : budgetGroups) {
-            if (entry.startsWith(prefix)) {
-                String data = entry.substring(prefix.length());
-                int firstColon = data.indexOf(':');
-                int secondColon = data.indexOf(':', firstColon + 1);
-                if (firstColon > 0 && secondColon > firstColon) {
-                    try {
-                        int cost = Integer.parseInt(data.substring(0, firstColon));
-                        int weight = Integer.parseInt(data.substring(firstColon + 1, secondColon));
-                        String enemyData = data.substring(secondColon + 1);
-                        SpawnGroup group = parseSpawnGroup(enemyData, cost, weight);
-                        if (group != null) groups.add(group);
-                    } catch (NumberFormatException ignored) {}
-                }
-            }
-        }
-        return groups;
-    }
-
     private static SpawnGroup parseSpawnGroup(String data, int cost, int weight) {
         List<Enemy> enemies = new ArrayList<>();
-        String[] parts = data.split(",");
-        for (String part : parts) {
+        for (String part : data.split(",")) {
             String[] ep = part.trim().split(":");
-            if (ep.length >= 3) {
-                String entityId = ep[0] + ":" + ep[1];
-                try {
-                    int qty = Integer.parseInt(ep[2]);
-                    enemies.add(new Enemy(entityId, qty));
-                } catch (NumberFormatException ignored) {}
-            }
+            if (ep.length < 3) continue;
+            try {
+                enemies.add(new Enemy(ep[0] + ":" + ep[1], Integer.parseInt(ep[2])));
+            } catch (NumberFormatException ignored) {}
         }
         return enemies.isEmpty() ? null : new SpawnGroup(enemies, cost, weight);
     }
 
-    private static class Enemy {
-        public String entityId;
-        public int qty;
-
-        public Enemy(String entityId, int qty) {
-            this.entityId = entityId;
-            this.qty = qty;
-        }
-    }
-
+    private record Enemy(String entityId, int qty) {}
     private record SpawnGroup(List<Enemy> enemies, int cost, int weight) {}
 
     private static class RaidSpawnTask {
-        List<String> remainingMobs;
+        List<EntityType<?>> remainingMobs;
         List<BlockPos> spawnPoints;
         Vec3 center;
         ChunkPos farmMainChunk;
-    }
-
-    public static FarmManager.FarmData getFarmForMob(ServerLevel level, UUID mobUUID) {
-        FarmOwner owner = mobToFarmMap.get(mobUUID);
-        if (owner == null) return null;
-        return FarmManager.getData(level).getFarmByMainChunk(owner.farmMainChunk());
     }
 }

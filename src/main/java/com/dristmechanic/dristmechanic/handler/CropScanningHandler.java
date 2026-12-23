@@ -10,103 +10,85 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.level.BlockEvent;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 @EventBusSubscriber(modid = Dristmechanic.MODID)
 public class CropScanningHandler {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(Dristmechanic.MODID);
-    private static volatile Object2IntMap<BlockState> cachedValues = new Object2IntOpenHashMap<>();
-    private static volatile boolean cacheInitialized = false;
-
-    static { cachedValues.defaultReturnValue(0); }
+    private static volatile Object2IntMap<BlockState> cachedValues;
 
     public static int getCropValue(BlockState state) {
-        if (!cacheInitialized) rebuildCache(Config.CROP_VALUES.get());
-        return cachedValues.getInt(state);
+        Object2IntMap<BlockState> cache = cachedValues;
+        if (cache == null) {
+            if (!Config.SPEC.isLoaded()) return 0;
+            rebuildCache(Config.CROP_VALUES.get());
+            cache = cachedValues;
+        }
+        return cache.getInt(state);
     }
 
-    public static void rebuildCache(List<? extends String> list) {
-        Object2IntMap<BlockState> newCache = new Object2IntOpenHashMap<>();
-        newCache.defaultReturnValue(0);
+    public static synchronized void rebuildCache(List<? extends String> list) {
+        Object2IntMap<BlockState> cache = new Object2IntOpenHashMap<>();
+        cache.defaultReturnValue(0);
         if (list != null) {
             for (String entry : list) {
                 String[] parts = entry.split("=");
-                if (parts.length == 2) {
-                    ResourceLocation rl = ResourceLocation.tryParse(parts[0].trim());
-                    try {
-                        int value = Integer.parseInt(parts[1].trim());
-                        if (rl != null) {
-                            var block = BuiltInRegistries.BLOCK.get(rl);
-                            if (block != Blocks.AIR) {
-                                for (BlockState state : block.getStateDefinition().getPossibleStates()) {
-                                    newCache.put(state, value);
-                                }
-                            }
+                if (parts.length != 2) continue;
+                ResourceLocation id = ResourceLocation.tryParse(parts[0].trim());
+                if (id == null) continue;
+                try {
+                    int value = Integer.parseInt(parts[1].trim());
+                    var block = BuiltInRegistries.BLOCK.get(id);
+                    if (block != Blocks.AIR) {
+                        for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                            cache.put(state, value);
                         }
-                    } catch (NumberFormatException ignored) {}
-                }
+                    }
+                } catch (NumberFormatException ignored) {}
             }
         }
-        cachedValues = newCache;
-        cacheInitialized = true;
+        cachedValues = cache;
     }
 
     @SubscribeEvent
     public static void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
         if (event.getLevel().isClientSide()) return;
         ServerLevel level = (ServerLevel) event.getLevel();
-        BlockPos pos = event.getPos();
-        ChunkPos chunkPos = new ChunkPos(pos);
-
-        if (isChunkLocked(level, chunkPos)) {
-            int value = getCropValue(event.getPlacedBlock());
-            if (value > 0) {
-                event.setCanceled(true);
-            }
+        if (getCropValue(event.getPlacedBlock()) <= 0) return;
+        if (isChunkLocked(level, new ChunkPos(event.getPos()))) {
+            event.setCanceled(true);
             return;
         }
-
-        int value = getCropValue(event.getPlacedBlock());
-        if (value > 0) {
-            FarmManager.onCropPlanted(level, pos);
-        }
+        FarmManager.onCropPlanted(level, event.getPos());
     }
 
     @SubscribeEvent
     public static void onBlockBreak(BlockEvent.BreakEvent event) {
         if (event.getLevel().isClientSide()) return;
-        ServerLevel level = (ServerLevel) event.getLevel();
-        BlockPos pos = event.getPos();
-
         if (getCropValue(event.getState()) > 0) {
-            FarmManager.onCropRemoved(level, pos);
+            FarmManager.onCropRemoved((ServerLevel) event.getLevel(), event.getPos());
         }
     }
 
-    public static void onBlockChanged(
-            net.minecraft.world.level.Level level, BlockPos pos,
-            BlockState oldState, BlockState newState) {
-        if (level.isClientSide()) return;
-        ServerLevel serverLevel = (ServerLevel) level;
+    /** Вызывается из миксина Level.setBlock: ловит ломание ботами, поршни, жителей и т.п. */
+    public static void onBlockChanged(Level level, BlockPos pos, BlockState oldState, BlockState newState) {
+        if (level.isClientSide() || oldState == newState) return;
         int oldValue = getCropValue(oldState);
         int newValue = getCropValue(newState);
-
-        if (oldValue > 0 && oldState.getBlock() == newState.getBlock()) return;
-
+        if (oldValue > 0 && oldState.getBlock() == newState.getBlock()) return; // рост той же культуры
+        ServerLevel serverLevel = (ServerLevel) level;
         if (newValue > 0) {
-            FarmManager.onCropPlanted(serverLevel, pos);
+            if (!isChunkLocked(serverLevel, new ChunkPos(pos))) {
+                FarmManager.onCropPlanted(serverLevel, pos);
+            }
         } else if (oldValue > 0) {
             FarmManager.onCropRemoved(serverLevel, pos);
         }
@@ -114,8 +96,7 @@ public class CropScanningHandler {
 
     public static boolean isChunkLocked(ServerLevel level, ChunkPos chunkPos) {
         LevelChunk chunk = level.getChunk(chunkPos.x, chunkPos.z);
-        Long lockedUntil = chunk.getData(ModAttachments.LOCKED_UNTIL.get());
-        return lockedUntil != null && lockedUntil > level.getGameTime();
+        return chunk.getData(ModAttachments.LOCKED_UNTIL.get()) > level.getGameTime();
     }
 
     public static void lockChunk(ServerLevel level, ChunkPos chunkPos, long until) {

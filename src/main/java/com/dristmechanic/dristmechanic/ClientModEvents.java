@@ -1,8 +1,23 @@
 package com.dristmechanic.dristmechanic;
 
-import com.dristmechanic.dristmechanic.client.*;
-import com.dristmechanic.dristmechanic.client.model.*;
+import com.dristmechanic.dristmechanic.client.ChemicalProjectileRenderer;
+import com.dristmechanic.dristmechanic.client.FarmbotRenderer;
+import com.dristmechanic.dristmechanic.client.FlashParticle;
+import com.dristmechanic.dristmechanic.client.HaybotRenderer;
+import com.dristmechanic.dristmechanic.client.RedTapeRenderer;
+import com.dristmechanic.dristmechanic.client.RedTapebotRenderer;
+import com.dristmechanic.dristmechanic.client.ScrapParticle;
+import com.dristmechanic.dristmechanic.client.TapeRenderer;
+import com.dristmechanic.dristmechanic.client.TapebotRenderer;
+import com.dristmechanic.dristmechanic.client.TotebotRenderer;
+import com.dristmechanic.dristmechanic.client.model.ChemicalProjectile;
+import com.dristmechanic.dristmechanic.client.model.Modelfarmbot;
+import com.dristmechanic.dristmechanic.client.model.Modelhaybot;
+import com.dristmechanic.dristmechanic.client.model.Modelred_tapebot;
+import com.dristmechanic.dristmechanic.client.model.Modeltape;
+import com.dristmechanic.dristmechanic.client.model.Modeltapebot;
 import com.dristmechanic.dristmechanic.init.ModEntities;
+import net.minecraft.client.renderer.entity.NoopRenderer;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -22,6 +37,8 @@ public class ClientModEvents {
         event.registerEntityRenderer(ModEntities.TAPE.get(), TapeRenderer::new);
         event.registerEntityRenderer(ModEntities.RED_TAPE.get(), RedTapeRenderer::new);
         event.registerEntityRenderer(ModEntities.CHEMICAL_PROJECTILE.get(), ChemicalProjectileRenderer::new);
+        // Облако пестицида рисуется партиклами (ChemicalProjectileRenderer.CloudEvents), как ванильное.
+        event.registerEntityRenderer(ModEntities.CHEMICAL_CLOUD.get(), NoopRenderer::new);
     }
 
     @SubscribeEvent
@@ -31,14 +48,13 @@ public class ClientModEvents {
         event.registerLayerDefinition(Modelred_tapebot.LAYER_LOCATION, Modelred_tapebot::createBodyLayer);
         event.registerLayerDefinition(Modeltapebot.LAYER_LOCATION, Modeltapebot::createBodyLayer);
         event.registerLayerDefinition(Modeltape.LAYER_LOCATION, Modeltape::createBodyLayer);
+        event.registerLayerDefinition(ChemicalProjectile.LAYER_LOCATION, ChemicalProjectile::createBodyLayer);
     }
 
     @SubscribeEvent
     public static void registerParticles(RegisterParticleProvidersEvent event) {
         event.registerSpriteSet(Dristmechanic.FLASH.get(), spriteSet ->
-                (options, level, x, y, z, xSpeed, ySpeed, zSpeed) ->
-                        new FlashParticle(level, x, y, z, xSpeed, ySpeed, zSpeed)
-        );
+                (options, level, x, y, z, xs, ys, zs) -> new FlashParticle(level, x, y, z, xs, ys, zs));
         event.registerSpecial(Dristmechanic.SCRAP.get(), new ScrapParticle.Factory());
     }
 }
