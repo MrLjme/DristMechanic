@@ -31,24 +31,30 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.PriorityQueue;
 
 /**
  * Единая навигация ботов: A* поиск, движение, прицеливание и ломание блоков в одном графе.
  * Стоимость ребра = реальное время (ходьба + ломание рукой по формуле игрока).
  * Без прыжков/паркура/установки блоков. Хитбоксы учитываются (footprint fw x fw, высота fh).
  *
- * Ключевые инварианты (исправляют "в симуляции ок, в игре петляет"):
+ * Ключевые инварианты:
  *  1) goalPos всегда равен реальному последнему поисковому(goal) — единый источник правды.
- *  2) REUSE пути только если путь ведёт именно к запрошенной клетке (pathGoal), а не просто к trackedCell.
- *  3) Собственное ломание блока НЕ вызывает полный репас: клетки плана отфильтрованы в shouldRecomputePath,
- *     ванильный ServerLevel-хук больше не сбрасывает прогресс после каждого сломанного блока.
+ *  2) REUSE пути только если путь ведёт именно к запрошенной клетке (pathGoal).
+ *  3) Собственное ломание НЕ вызывает полный репас: клетки плана отфильтрованы в shouldRecomputePath.
  *  4) Шаги валидируются лениво каждый тик; репас только когда текущий шаг реально сломан.
- *  5) Ломаем минимальный набор клеток (как Baritone): горизонталь — fh слоёв, слой над головой —
- *     только при неполной опоре; опорный блок назначения никогда не ломается.
- *  6) Ломание — только боевой/рабочий контекст (canBreak): трекинг цели или mob.isAggressive()
- *     (SmartMelee/рейды/RemoveCropGoal ставят его в start()). Мирная прогулка — walk-only A*.
+ *  5) Ломаем минимальный набор клеток (как Baritone); опорный блок назначения никогда не ломается.
+ *  6) Ломание — только боевой/рабочий контекст (canBreak).
+ *
+ * Оптимизация (без изменения геймплея):
+ *  - Индексная бинарная куча с decrease-key (корректный A*), растёт динамически.
+ *  - Генерация ходов без аллокаций: пул Move, скретч-буферы клеток, упакованный standable,
+ *    кэш опоры узла, переиспользуемые fastutil-карты.
+ *  - shouldRecomputePath смотрит только ближайшие шаги -> нет O(N^2) репасов в рейде.
+ *  - Трекинг цели: интервал зависит от дистанции + пропуск поиска, если цель у конца пути.
+ *  - Кэш клеток на тик для исполнения; digTick кэширует цель и LOS.
+ *  - Путь корректно достигает isDone() на последнем шаге.
  */
 public class BotNavigation extends GroundPathNavigation {
 
@@ -81,15 +87,16 @@ public class BotNavigation extends GroundPathNavigation {
         if (stepIndex < steps.size()) {
             Step s = steps.get(stepIndex);
             sb.append(" curStep dest=").append(s.x).append(",").append(s.y).append(",").append(s.z).append(" clearCells=").append(s.clear.length);
-            sb.append(" stepValid=").append(stepValid(s)).append(" hasSolid=").append(hasSolid(s));
-            sb.append(" support=").append(f2(maxSupport(s.x, s.y - 1, s.z, null)));
+            sb.append(" stepValid=").append((checkStep(s) & 1) != 0).append(" hasSolid=").append(hasSolidT(s));
+            sb.append(" support=").append(f2(maxSupportT(s.x, s.y - 1, s.z)));
         }
         sb.append(" | digTarget=").append(digTarget).append(" digTicks=").append(digTicks).append("/").append(digRequired).append(" stage=").append(lastStage);
         if (mob instanceof AnimatedAttacker aa) sb.append(" aa.breaking=").append(aa.getBreakingBlock()).append(" aa.attacking=").append(aa.isAttackingState()).append(" aa.ticks=").append(aa.getAttackTicks());
         sb.append(" | stuck=").append(stuckTicks).append(" walkStall=").append(walkStall).append(" digStall=").append(digStall);
         long now = level.getGameTime();
         sb.append(" failUntil=").append(failUntil).append(" lastRepath=").append(lastRepath).append(" now=").append(now);
-        sb.append(" | goalPos=").append(goalPos).append(" acc=").append(goalAccuracy).append(" tracked=").append(tracked == null ? "null" : tracked.blockPosition());
+        sb.append(" | goalPos=").append(goalPos).append(" pathGoal=").append(pathGoal).append(" acc=").append(goalAccuracy)
+                .append(" tracked=").append(tracked == null ? "null" : tracked.blockPosition());
         LOG.info("[" + tag() + "] " + sb);
     }
     private static String fmt(Vec3 v) { return f2(v.x) + "," + f2(v.y) + "," + f2(v.z); }
@@ -102,7 +109,13 @@ public class BotNavigation extends GroundPathNavigation {
     private static final int UNBREAKABLE = 8191;
     private static final double REACH = 4.5;
     private static final double SPEED_FACTOR = 0.5;
+    private static final double SQRT2 = 1.41421356;
     private static final int[][] DIRS = {{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1}};
+    private static final int[][] NEIGH = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1},{0,1,0}};
+    private static final int[] START_OFFSETS = {0, -1, 1, -2, -3};
+    private static final long[] EMPTY_BREAKS = new long[0];
+    private static final LongOpenHashSet EMPTY_CUM = new LongOpenHashSet(0);
+    private static final int RECOMPUTE_LOOKAHEAD = 4;
 
     private final int fw, fh;
     private double breakSpeed = 1.0;
@@ -113,14 +126,25 @@ public class BotNavigation extends GroundPathNavigation {
     private int goalAccuracy;
     @Nullable private Entity tracked;
     private BlockPos trackedCell;
-    /** Все клетки, которые план предполагает пустыми (включая запланированное ломание). */
     private final LongOpenHashSet plannedCells = new LongOpenHashSet();
 
-    private long lastRepath, failUntil;
+    private long lastRepath, failUntil, lastTrackCheck;
     private int stuckTicks, digTicks, digRequired, lastStage = -1;
     @Nullable private BlockPos digTarget;
     private Vec3 lastPos = Vec3.ZERO;
-    private int minX, minY, minZ, maxX, maxY, maxZ;
+    private long digClipTick;
+    private double digClipX, digClipY, digClipZ;
+
+    private final Long2IntOpenHashMap tickCache = new Long2IntOpenHashMap(256);
+    private long tickStamp = Long.MIN_VALUE;
+
+    private final Long2ObjectOpenHashMap<SNode> nodeMap = new Long2ObjectOpenHashMap<>(1024);
+    private final Long2IntOpenHashMap cellCache = new Long2IntOpenHashMap(4096);
+    private SNode[] heap = new SNode[0];
+    private int heapSize;
+    private Move[] movePool = new Move[0];
+    private long[] cellScratch = new long[0];
+    private long[] breakScratch = new long[0];
 
     public BotNavigation(Mob mob, Level level) {
         super(mob, level);
@@ -131,8 +155,6 @@ public class BotNavigation extends GroundPathNavigation {
 
     public void setBreakSpeed(double v) { this.breakSpeed = Math.max(0.05, v); }
 
-    /** Ломание разрешено только в бою/работе: трекинг живой цели или aggressive
-     *  (SmartMelee/MoveToRaidCenter/RemoveCropGoal ставят его в start(), прогулка — никогда). */
     private boolean canBreak() { return tracked != null || mob.isAggressive(); }
 
     // ======================= совместимость с PathNavigation =======================
@@ -142,7 +164,7 @@ public class BotNavigation extends GroundPathNavigation {
     @Override protected void trimPath() { }
 
     @Override public boolean isStableDestination(BlockPos pos) {
-        return supportTop(info(pos.getX(), pos.getY() - 1, pos.getZ(), null)) >= 0;
+        return supportTopQ(tinfo(BlockPos.asLong(pos.getX(), pos.getY() - 1, pos.getZ()))) >= 0;
     }
 
     @Nullable @Override public Path createPath(Entity target, int accuracy) {
@@ -153,7 +175,6 @@ public class BotNavigation extends GroundPathNavigation {
             return path;
         }
         dbg("createPath(Entity) target={} cell={} acc={}", cell, cell, accuracy);
-        // Трекинг ставим ДО поиска: от него зависит режим ломания (canBreak).
         this.tracked = target; this.trackedCell = cell;
         return pathTo(cell, accuracy);
     }
@@ -161,13 +182,12 @@ public class BotNavigation extends GroundPathNavigation {
     @Override public boolean moveTo(Entity target, double speed) {
         Path p = createPath(target, 0);
         boolean ok = p != null && moveTo(p, speed);
-        dbg("moveTo(Entity) target={} speed={} -> {}", target.blockPosition(), f2(speed), ok);
+        if (DEBUG) dbg("moveTo(Entity) target={} speed={} -> {}", target.blockPosition(), f2(speed), ok);
         return ok;
     }
 
     @Nullable @Override public Path createPath(BlockPos pos, int accuracy) {
         if (level.isClientSide) return null;
-        // Статическая цель: трекинг сущности не должен перехватывать путь.
         this.tracked = null; this.trackedCell = null;
         return pathTo(pos, accuracy);
     }
@@ -198,15 +218,18 @@ public class BotNavigation extends GroundPathNavigation {
     }
 
     @Override public boolean shouldRecomputePath(BlockPos pos) {
-        if (path == null || path.isDone()) return false;
-        // Клетки плана (в т.ч. наше собственное ломание) исполняются пошагово:
-        // ломание -> digTick, препятствие/лава/опора -> stepValid -> repath. Полный репас не нужен.
-        if (plannedCells.contains(pos.asLong())) return false;
-        if (pos.getX() >= minX && pos.getX() <= maxX && pos.getY() >= minY && pos.getY() <= maxY
-                && pos.getZ() >= minZ && pos.getZ() <= maxZ) {
-            cShouldRecompute++;
-            if (DEBUG && cShouldRecompute % 20 == 1) dbg("shouldRecompute HIT#{} pos={} (bbox {}..{} / {}..{} / {}..{})", cShouldRecompute, pos, minX, maxX, minY, maxY, minZ, maxZ);
-            return true;
+        if (path == null || path.isDone() || steps.isEmpty()) return false;
+        long key = pos.asLong();
+        if (plannedCells.contains(key)) return false;
+        int end = Math.min(stepIndex + RECOMPUTE_LOOKAHEAD, steps.size());
+        int px = pos.getX(), py = pos.getY(), pz = pos.getZ();
+        for (int i = stepIndex; i < end; i++) {
+            Step s = steps.get(i);
+            if (px >= s.x && px < s.x + fw && pz >= s.z && pz < s.z + fw && py >= s.y - 1 && py <= s.y + fh) {
+                cShouldRecompute++;
+                return true;
+            }
+            for (long k : s.clear) if (k == key) { cShouldRecompute++; return true; }
         }
         return false;
     }
@@ -214,10 +237,10 @@ public class BotNavigation extends GroundPathNavigation {
     @Override public void stop() {
         dbg("STOP (stepsDone={} broken={})", cSteps, cBroken);
         cancelDig();
-        steps = new ArrayList<>(); stepIndex = 0;
+        steps.clear(); stepIndex = 0;
         plannedCells.clear();
         tracked = null; trackedCell = null;
-        goalPos = null; pathGoal = null; failUntil = 0;
+        goalPos = null; pathGoal = null; failUntil = 0; lastTrackCheck = 0;
         super.stop();
     }
 
@@ -225,7 +248,9 @@ public class BotNavigation extends GroundPathNavigation {
 
     private static final class SNode {
         final int x, y, z; final long key;
-        double g, f; SNode parent; long[] breaks; LongOpenHashSet cum; boolean closed;
+        double g, f, sup = 1.0;
+        SNode parent; long[] breaks = EMPTY_BREAKS; LongOpenHashSet cum = EMPTY_CUM;
+        boolean closed; int heapIdx = -1;
         SNode(int x, int y, int z) { this.x = x; this.y = y; this.z = z; this.key = BlockPos.asLong(x, y, z); }
     }
     private static final class Step {
@@ -233,73 +258,130 @@ public class BotNavigation extends GroundPathNavigation {
         Step(int x, int y, int z, long[] clear) { this.x = x; this.y = y; this.z = z; this.clear = clear; }
     }
     private static final class Move {
-        final int x, y, z; final long key; final double cost; final long[] breaks;
-        Move(int x, int y, int z, double c, long[] b) { this.x = x; this.y = y; this.z = z; this.key = BlockPos.asLong(x, y, z); this.cost = c; this.breaks = b; }
+        int x, y, z; long key; double cost, sup; long[] breaks = EMPTY_BREAKS;
+    }
+
+    private void ensureBuffers(int maxExp, int maxDrop) {
+        int movesNeed = 8 * (3 + maxDrop) + 1;
+        if (movePool.length < movesNeed) {
+            movePool = new Move[movesNeed];
+            for (int i = 0; i < movesNeed; i++) movePool[i] = new Move();
+        }
+        int cellsNeed = fw * fw * (maxDrop + fh + 2) + 8;
+        if (cellScratch.length < cellsNeed) { cellScratch = new long[cellsNeed]; breakScratch = new long[cellsNeed]; }
+        // Начальная ёмкость; куча растёт динамически в heapPush (фронт > бюджета раскрытий).
+        if (heap.length < maxExp + 2) heap = new SNode[maxExp + 2];
+    }
+
+    // --- индексная бинарная куча (decrease-key, динамический рост) ---
+    private static boolean less(SNode a, SNode b) { return a.f < b.f || (a.f == b.f && a.g > b.g); }
+    private void heapPush(SNode n) {
+        if (heapSize == heap.length) heap = Arrays.copyOf(heap, Math.max(16, heap.length << 1));
+        heap[heapSize] = n; n.heapIdx = heapSize; heapSize++;
+        heapSiftUp(n.heapIdx);
+    }
+    private void heapSiftUp(int i) {
+        SNode[] a = heap;
+        while (i > 0) {
+            int p = (i - 1) >> 1;
+            if (less(a[i], a[p])) { SNode t = a[i]; a[i] = a[p]; a[p] = t; a[i].heapIdx = i; a[p].heapIdx = p; i = p; }
+            else break;
+        }
+    }
+    private void heapSiftDown(int i) {
+        SNode[] a = heap; int n = heapSize;
+        while (true) {
+            int l = 2 * i + 1, r = l + 1, m = i;
+            if (l < n && less(a[l], a[m])) m = l;
+            if (r < n && less(a[r], a[m])) m = r;
+            if (m == i) break;
+            SNode t = a[i]; a[i] = a[m]; a[m] = t; a[i].heapIdx = i; a[m].heapIdx = m; i = m;
+        }
+    }
+    private SNode heapPoll() {
+        SNode root = heap[0];
+        heapSize--;
+        if (heapSize > 0) {
+            SNode last = heap[heapSize];
+            heap[0] = last; last.heapIdx = 0;
+            heapSiftDown(0);
+        }
+        heap[heapSize] = null;
+        root.heapIdx = -1;
+        return root;
     }
 
     @Nullable private Path search(BlockPos goal, int accuracy) {
         long t0 = System.nanoTime();
         cSearch++;
-        // Единый источник правды: любой поиск фиксирует реальную цель.
         this.goalPos = goal; this.goalAccuracy = accuracy;
         int[] s = startCell();
         if (s == null) { cSearchFail++; dbg("SEARCH start=null pos={} onGround={} -> NULL", fmt(mob.position()), mob.onGround()); return null; }
-        if (Math.abs(s[0]-goal.getX()) + Math.abs(s[1]-goal.getY()) + Math.abs(s[2]-goal.getZ()) <= accuracy) {
+        int gx = goal.getX(), gy = goal.getY(), gz = goal.getZ();
+        if (Math.abs(s[0]-gx) + Math.abs(s[1]-gy) + Math.abs(s[2]-gz) <= accuracy) {
             dbg("SEARCH already-at-goal start={} goal={} acc={}", s, goal, accuracy); return null;
         }
         double walk = walkCost();
         int range = (int) mob.getAttributeBaseValue(Attributes.FOLLOW_RANGE);
         int maxExp = Mth.clamp(range * range * 4, 512, 8192);
         int rl = range + 8;
-        Long2IntOpenHashMap cache = new Long2IntOpenHashMap(1024);
-        Long2ObjectOpenHashMap<SNode> nodes = new Long2ObjectOpenHashMap<>();
-        PriorityQueue<SNode> open = new PriorityQueue<>((a, b) -> a.f != b.f ? Double.compare(a.f, b.f) : Double.compare(b.g, a.g));
+        int stepH = (int) Math.floor(mob.getAttributeValue(Attributes.STEP_HEIGHT));
+        int maxDrop = Math.max(1, (int) Math.floor(mob.getAttributeValue(Attributes.SAFE_FALL_DISTANCE)));
+        ensureBuffers(maxExp, maxDrop);
+        nodeMap.clear(); cellCache.clear();
+        for (int i = 0; i < heapSize; i++) heap[i] = null; // освобождаем узлы прошлого поиска
+        heapSize = 0;
+
         SNode start = new SNode(s[0], s[1], s[2]);
-        start.g = 0; start.cum = new LongOpenHashSet(); start.f = h(start, goal, walk);
-        nodes.put(start.key, start); open.add(start);
+        start.g = 0; start.cum = EMPTY_CUM;
+        int st0 = standable(s[0], s[1], s[2], EMPTY_CUM, cellCache);
+        start.sup = st0 >= 0 ? (st0 & 255) / 255.0 : 1.0;
+        start.f = h(start.x, start.y, start.z, gx, gy, gz, walk);
+        nodeMap.put(start.key, start); heapPush(start);
         SNode best = start; double bestH = start.f;
         int exp = 0;
-        while (!open.isEmpty() && exp < maxExp) {
-            SNode cur = open.poll();
-            if (cur.closed) continue;
+        while (heapSize > 0 && exp < maxExp) {
+            SNode cur = heapPoll();
             cur.closed = true; exp++;
-            double hh = h(cur, goal, walk);
+            double hh = h(cur.x, cur.y, cur.z, gx, gy, gz, walk);
             if (hh < bestH) { bestH = hh; best = cur; }
-            if (Math.abs(cur.x-goal.getX()) + Math.abs(cur.y-goal.getY()) + Math.abs(cur.z-goal.getZ()) <= accuracy) {
+            if (Math.abs(cur.x-gx) + Math.abs(cur.y-gy) + Math.abs(cur.z-gz) <= accuracy) {
                 Path p = build(start, cur, goal, true);
-                dbg("SEARCH REACHED start={} goal={} acc={} exp={}/{} cost={}t nodes={} steps={} ms={}",
-                        s, goal, accuracy, exp, maxExp, f1((float)cur.g), p.getNodeCount(), steps.size(), f2((System.nanoTime()-t0)/1e6));
+                dbg("SEARCH REACHED exp={}/{} cost={}t nodes={} steps={} ms={}",
+                        exp, maxExp, f1((float)cur.g), p.getNodeCount(), steps.size(), f2((System.nanoTime()-t0)/1e6));
                 return p;
             }
             if (Math.abs(cur.x-s[0]) > rl || Math.abs(cur.z-s[2]) > rl || Math.abs(cur.y-s[1]) > rl) continue;
-            for (Move m : moves(cur, cache, walk)) {
-                SNode n = nodes.get(m.key);
-                if (n == null) { n = new SNode(m.x, m.y, m.z); nodes.put(m.key, n); }
+            int mc = moves(cur, cellCache, walk, maxDrop, stepH);
+            for (int i = 0; i < mc; i++) {
+                Move m = movePool[i];
+                SNode n = nodeMap.get(m.key);
+                if (n == null) { n = new SNode(m.x, m.y, m.z); nodeMap.put(m.key, n); }
                 if (n.closed) continue;
                 double ng = cur.g + m.cost;
                 if (ng < n.g - 1e-9 || (n.parent == null && n != start)) {
-                    n.g = ng; n.parent = cur; n.breaks = m.breaks;
+                    n.g = ng; n.parent = cur; n.breaks = m.breaks; n.sup = m.sup;
                     if (m.breaks.length == 0) n.cum = cur.cum;
-                    else { n.cum = new LongOpenHashSet(cur.cum); for (long b : m.breaks) n.cum.add(b); }
-                    n.f = ng + h(n, goal, walk);
-                    open.add(n);
+                    else { LongOpenHashSet cs = new LongOpenHashSet(cur.cum); for (long b : m.breaks) cs.add(b); n.cum = cs; }
+                    n.f = ng + h(n.x, n.y, n.z, gx, gy, gz, walk);
+                    if (n.heapIdx >= 0) heapSiftUp(n.heapIdx); else heapPush(n);
                 }
             }
         }
         if (best != start) {
             Path p = build(start, best, goal, false);
             cSearchFail++;
-            dbg("SEARCH PARTIAL start={} goal={} exp={}/{} bestH={} cost={}t nodes={} ms={} (цель недостижима/бюджет)",
-                    s, goal, exp, maxExp, f2(bestH), f1((float)best.g), p.getNodeCount(), f2((System.nanoTime()-t0)/1e6));
+            dbg("SEARCH PARTIAL exp={}/{} bestH={} cost={}t nodes={} ms={}",
+                    exp, maxExp, f2(bestH), f1((float)best.g), p.getNodeCount(), f2((System.nanoTime()-t0)/1e6));
             return p;
         }
         cSearchFail++;
-        dbg("SEARCH NULL start={} goal={} exp={}/{} bestH={} ms={} (нет прогресса)", s, goal, exp, maxExp, f2(bestH), f2((System.nanoTime()-t0)/1e6));
+        dbg("SEARCH NULL exp={}/{} bestH={} ms={}", exp, maxExp, f2(bestH), f2((System.nanoTime()-t0)/1e6));
         return null;
     }
 
-    private double h(SNode n, BlockPos g, double walk) {
-        int dx = Math.abs(n.x-g.getX()), dz = Math.abs(n.z-g.getZ()), dy = Math.abs(n.y-g.getY());
+    private double h(int x, int y, int z, int gx, int gy, int gz, double walk) {
+        int dx = Math.abs(x-gx), dz = Math.abs(z-gz), dy = Math.abs(y-gy);
         return walk * (Math.max(dx, dz) + 0.41421356 * Math.min(dx, dz) + dy);
     }
     private double walkCost() {
@@ -311,14 +393,11 @@ public class BotNavigation extends GroundPathNavigation {
         cBuild++;
         List<SNode> chain = new ArrayList<>();
         for (SNode n = end; n != null; n = n.parent) chain.add(n);
-        List<Node> pn = new ArrayList<>(); List<Step> st = new ArrayList<>();
-        minX = minY = minZ = Integer.MAX_VALUE; maxX = maxY = maxZ = Integer.MIN_VALUE;
+        List<Node> pn = new ArrayList<>(chain.size());
+        List<Step> st = new ArrayList<>(Math.max(0, chain.size() - 1));
         for (int i = chain.size() - 1; i >= 0; i--) {
             SNode n = chain.get(i);
             Node node = new Node(n.x, n.y, n.z); node.type = PathType.WALKABLE; pn.add(node);
-            minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x + fw);
-            minY = Math.min(minY, n.y - 1); maxY = Math.max(maxY, n.y + fh);
-            minZ = Math.min(minZ, n.z); maxZ = Math.max(maxZ, n.z + fw);
             if (i < chain.size() - 1) st.add(new Step(n.x, n.y, n.z, clearCells(chain.get(i + 1), n)));
         }
         this.steps = st; this.stepIndex = 0; this.pathGoal = goal;
@@ -327,142 +406,173 @@ public class BotNavigation extends GroundPathNavigation {
         walkStall = 0; digStall = 0; lastLoggedStep = -1;
         Path p = new Path(pn, goal, reached);
         this.path = p;
+        if (st.isEmpty()) p.advance();
         return p;
     }
 
-    // Минимальный набор клеток под ломание — как в Baritone (MovementTraverse ломает ровно 2 блока,
-    // MovementAscend/Descend — 3). Лишний слой над головой (y+fh) нужен ТОЛЬКО при неполной опоре
-    // (полублок), ровно как проверяет standable. Опорный блок назначения (n.y-1) никогда не ломается.
     private long[] clearCells(SNode prev, SNode n) {
-        LongOpenHashSet set = new LongOpenHashSet();
         int dx = Integer.signum(n.x-prev.x), dz = Integer.signum(n.z-prev.z), dy = n.y-prev.y;
         if (dy == 1) {
-            boolean headroom = maxSupport(n.x, n.y-1, n.z, null) < 0.999;
+            boolean headroom = maxSupportT(n.x, n.y-1, n.z) < 0.999;
+            long[] a = new long[fw*fw*fh + fw*fw + (headroom ? fw*fw : 0)];
+            int k = 0;
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
-                for (int fy = 0; fy < fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
-                set.add(BlockPos.asLong(prev.x+fx, prev.y+fh, prev.z+fz));
-                if (headroom) set.add(BlockPos.asLong(n.x+fx, n.y+fh, n.z+fz));
+                for (int fy = 0; fy < fh; fy++) a[k++] = BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz);
+                a[k++] = BlockPos.asLong(prev.x+fx, prev.y+fh, prev.z+fz);
+                if (headroom) a[k++] = BlockPos.asLong(n.x+fx, n.y+fh, n.z+fz);
             }
+            if (fw > 1) k = dedup(a, k);
+            return k == a.length ? a : Arrays.copyOf(a, k);
         } else if (dy < 0 && (dx != 0 || dz != 0)) {
+            int layers = -dy + fh;
+            long[] a = new long[fw*fw*layers]; int k = 0;
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-                for (int fy = 0; fy < -dy + fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
+                for (int fy = 0; fy < layers; fy++) a[k++] = BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz);
+            return a;
         } else if (dy == 0 && (dx != 0 || dz != 0)) {
-            int layers = fh + (maxSupport(n.x, n.y-1, n.z, null) < 0.999 ? 1 : 0);
+            int layers = fh + (maxSupportT(n.x, n.y-1, n.z) < 0.999 ? 1 : 0);
+            long[] a = new long[fw*fw*layers]; int k = 0;
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-                for (int fy = 0; fy < layers; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
+                for (int fy = 0; fy < layers; fy++) a[k++] = BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz);
+            return a;
         } else if (dy == -1 && dx == 0 && dz == 0) {
-            // Копаем вниз: ломаем пол под ногами (n.y), а НЕ новую опору (n.y-1).
+            long[] a = new long[fw*fw*fh]; int k = 0;
             for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-                for (int fy = 0; fy < fh; fy++) set.add(BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz));
+                for (int fy = 0; fy < fh; fy++) a[k++] = BlockPos.asLong(n.x+fx, n.y+fy, n.z+fz);
+            return a;
         }
-        return set.toLongArray();
+        return EMPTY_BREAKS;
     }
 
-    // ======================= генерация ходов =======================
+    // ======================= генерация ходов (без аллокаций) =======================
 
-    private List<Move> moves(SNode cur, Long2IntOpenHashMap cache, double walk) {
-        List<Move> out = new ArrayList<>(24);
+    private int addMove(int cnt, int x, int y, int z, double cost, long[] breaks, double sup) {
+        Move m = movePool[cnt];
+        m.x = x; m.y = y; m.z = z; m.key = BlockPos.asLong(x, y, z);
+        m.cost = cost; m.breaks = breaks; m.sup = sup;
+        return cnt + 1;
+    }
+
+    private int moves(SNode cur, Long2IntOpenHashMap cache, double walk, int maxDrop, int stepH) {
+        int cnt = 0;
         boolean breakOk = canBreak();
         int x = cur.x, y = cur.y, z = cur.z;
-        double[] eye = eye(cur, cache);
-        int step = (int) Math.floor(mob.getAttributeValue(Attributes.STEP_HEIGHT));
-        int maxDrop = Math.max(1, (int) Math.floor(mob.getAttributeValue(Attributes.SAFE_FALL_DISTANCE)));
+        LongOpenHashSet cum = cur.cum;
+        double ex = x + fw/2.0, ey = y - 1 + cur.sup + mob.getEyeHeight(), ez = z + fw/2.0;
         for (int[] d : DIRS) {
             int nx = x + d[0], nz = z + d[1]; boolean diag = d[0] != 0 && d[1] != 0;
-            double base = walk * (diag ? 1.41421356 : 1.0);
-            if (diag && (!bodyClear(x+d[0], y, z, cur.cum, cache) || !bodyClear(x, y, z+d[1], cur.cum, cache))) continue;
-            double[] sw = standable(nx, y, nz, cur.cum, cache);
-            if (sw != null) out.add(new Move(nx, y, nz, base + (sw[1] > 0 ? 15 : 0), new long[0]));
-            if (step >= 1) {
-                boolean okd = !diag || (standable(x+d[0], y, z, cur.cum, cache) != null && standable(x, y, z+d[1], cur.cum, cache) != null);
+            double base = walk * (diag ? SQRT2 : 1.0);
+            if (diag && (!bodyClear(x+d[0], y, z, cum, cache) || !bodyClear(x, y, z+d[1], cum, cache))) continue;
+            int sw = standable(nx, y, nz, cum, cache);
+            if (sw >= 0) cnt = addMove(cnt, nx, y, nz, base + ((sw & 256) != 0 ? 15 : 0), EMPTY_BREAKS, (sw & 255) / 255.0);
+            if (stepH >= 1) {
+                boolean okd = !diag || (standable(x+d[0], y, z, cum, cache) >= 0 && standable(x, y, z+d[1], cum, cache) >= 0);
                 if (okd) {
-                    double[] su = standable(nx, y+1, nz, cur.cum, cache);
-                    if (su != null && bodyClear(x, y+fh, z, cur.cum, cache))
-                        out.add(new Move(nx, y+1, nz, base + 3 + (su[1] > 0 ? 15 : 0), new long[0]));
-                    else if (breakOk && supAny(nx, y, nz, cur.cum, cache)) {
-                        long[] br = collectBreaks(ascendCells(x, y, z, nx, nz), eye, cur.cum, cache);
-                        if (br != null && br.length > 0) out.add(new Move(nx, y+1, nz, base + 3 + breakCost(br, cur.cum, cache), br));
+                    int su = standable(nx, y+1, nz, cum, cache);
+                    if (su >= 0 && bodyClear(x, y+fh, z, cum, cache))
+                        cnt = addMove(cnt, nx, y+1, nz, base + 3 + ((su & 256) != 0 ? 15 : 0), EMPTY_BREAKS, (su & 255) / 255.0);
+                    else if (breakOk && supAny(nx, y, nz, cum, cache)) {
+                        int an = ascendCells(x, y, z, nx, nz, cache);
+                        long[] br = collectBreaks(cellScratch, an, ex, ey, ez, cum, cache);
+                        if (br != null && br.length > 0)
+                            cnt = addMove(cnt, nx, y+1, nz, base + 3 + breakCost(br, cum, cache), br, maxSupport(nx, y, nz, cum, cache));
                     }
                 }
             }
             for (int dd = 1; dd <= maxDrop; dd++) {
                 int ny = y - dd;
-                double[] sd = standable(nx, ny, nz, cur.cum, cache);
-                long[] shaft = shaftCells(nx, ny, nz, dd);
-                if (sd != null && allClear(shaft, cur.cum, cache))
-                    out.add(new Move(nx, ny, nz, base + 4 + 2*dd + (sd[1] > 0 ? 15 : 0), new long[0]));
-                else if (breakOk && supAny(nx, ny-1, nz, cur.cum, cache)) {
-                    long[] br = collectBreaks(shaft, eye, cur.cum, cache);
-                    if (br != null && br.length > 0) out.add(new Move(nx, ny, nz, base + 4 + 2*dd + breakCost(br, cur.cum, cache), br));
+                int sd = standable(nx, ny, nz, cum, cache);
+                int sn = shaftCells(nx, ny, nz, dd);
+                if (sd >= 0 && allClear(cellScratch, sn, cum, cache))
+                    cnt = addMove(cnt, nx, ny, nz, base + 4 + 2*dd + ((sd & 256) != 0 ? 15 : 0), EMPTY_BREAKS, (sd & 255) / 255.0);
+                else if (breakOk && supAny(nx, ny-1, nz, cum, cache)) {
+                    long[] br = collectBreaks(cellScratch, sn, ex, ey, ez, cum, cache);
+                    if (br != null && br.length > 0)
+                        cnt = addMove(cnt, nx, ny, nz, base + 4 + 2*dd + breakCost(br, cum, cache), br, maxSupport(nx, ny-1, nz, cum, cache));
                 }
             }
-            if (breakOk && sw == null && supAny(nx, y-1, nz, cur.cum, cache)) {
-                boolean headroom = maxSupport(nx, y-1, nz, cur.cum) < 0.999;
-                long[] br = collectBreaks(tunnelCells(nx, y, nz, headroom), eye, cur.cum, cache);
-                if (br != null && br.length > 0) out.add(new Move(nx, y, nz, base + breakCost(br, cur.cum, cache), br));
+            if (breakOk && sw < 0 && supAny(nx, y-1, nz, cum, cache)) {
+                boolean headroom = maxSupport(nx, y-1, nz, cum, cache) < 0.999;
+                int tn = tunnelCells(nx, y, nz, headroom);
+                long[] br = collectBreaks(cellScratch, tn, ex, ey, ez, cum, cache);
+                if (br != null && br.length > 0)
+                    cnt = addMove(cnt, nx, y, nz, base + breakCost(br, cum, cache), br, maxSupport(nx, y-1, nz, cum, cache));
             }
         }
-        if (!breakOk) return out;
-        long[] below = belowCells(x, y, z);
-        LongOpenHashSet solids = new LongOpenHashSet(); boolean ok = true;
-        for (long b : below) {
-            int t = type(info(b, cur.cum, cache));
+        if (!breakOk) return cnt;
+        int bn = belowCells(x, y, z);
+        int m = 0; boolean ok = true;
+        for (int i = 0; i < bn; i++) {
+            long b = cellScratch[i];
+            int t = type(info(b, cum, cache));
             if (t == GROUND || t == SOLID) {
-                if (!breakable(b, cur.cum, cache) || lavaAdj(b, cur.cum, cache)) { ok = false; break; }
-                solids.add(b);
+                if (!breakable(b, cum, cache) || lavaAdj(b, cum, cache)) { ok = false; break; }
+                breakScratch[m++] = b;
             }
         }
-        if (ok && !solids.isEmpty() && supAny(x, y-2, z, cur.cum, cache) && !dangerBelow(x, y-2, z, cur.cum, cache)) {
-            long[] br = collectBreaks(solids.toLongArray(), eye, cur.cum, cache);
-            if (br != null && br.length > 0) out.add(new Move(x, y-1, z, 6 + breakCost(br, cur.cum, cache), br));
+        if (ok && m > 0 && supAny(x, y-2, z, cum, cache) && !dangerBelow(x, y-2, z, cum, cache)) {
+            long[] br = collectBreaks(breakScratch, m, ex, ey, ez, cum, cache);
+            if (br != null && br.length > 0)
+                cnt = addMove(cnt, x, y-1, z, 6 + breakCost(br, cum, cache), br, maxSupport(x, y-2, z, cum, cache));
+        }
+        return cnt;
+    }
+
+    private int ascendCells(int x, int y, int z, int nx, int nz, Long2IntOpenHashMap c) {
+        boolean headroom = maxSupport(nx, y, nz, null, c) < 0.999;
+        int n = 0;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
+            for (int fy = 0; fy < fh; fy++) cellScratch[n++] = BlockPos.asLong(nx+fx, y+1+fy, nz+fz);
+            cellScratch[n++] = BlockPos.asLong(x+fx, y+fh, z+fz);
+            if (headroom) cellScratch[n++] = BlockPos.asLong(nx+fx, y+1+fh, nz+fz);
+        }
+        return fw > 1 ? dedup(cellScratch, n) : n;
+    }
+    private int shaftCells(int nx, int ny, int nz, int d) {
+        int n = 0;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
+            for (int fy = 0; fy < d+fh; fy++) cellScratch[n++] = BlockPos.asLong(nx+fx, ny+fy, nz+fz);
+        return n;
+    }
+    private int tunnelCells(int nx, int y, int nz, boolean headroom) {
+        int layers = fh + (headroom ? 1 : 0), n = 0;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
+            for (int fy = 0; fy < layers; fy++) cellScratch[n++] = BlockPos.asLong(nx+fx, y+fy, nz+fz);
+        return n;
+    }
+    private int belowCells(int x, int y, int z) {
+        int n = 0;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) cellScratch[n++] = BlockPos.asLong(x+fx, y-1, z+fz);
+        return n;
+    }
+    private static int dedup(long[] a, int n) {
+        int out = 0;
+        for (int i = 0; i < n; i++) {
+            long v = a[i]; boolean dup = false;
+            for (int j = 0; j < out; j++) if (a[j] == v) { dup = true; break; }
+            if (!dup) a[out++] = v;
         }
         return out;
     }
 
-    private long[] ascendCells(int x, int y, int z, int nx, int nz) {
-        LongOpenHashSet s = new LongOpenHashSet();
-        boolean headroom = maxSupport(nx, y, nz, null) < 0.999;
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
-            for (int fy = 0; fy < fh; fy++) s.add(BlockPos.asLong(nx+fx, y+1+fy, nz+fz));
-            s.add(BlockPos.asLong(x+fx, y+fh, z+fz));
-            if (headroom) s.add(BlockPos.asLong(nx+fx, y+1+fh, nz+fz));
-        }
-        return s.toLongArray();
-    }
-    private long[] shaftCells(int nx, int ny, int nz, int d) {
-        LongOpenHashSet s = new LongOpenHashSet();
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-            for (int fy = 0; fy < d+fh; fy++) s.add(BlockPos.asLong(nx+fx, ny+fy, nz+fz));
-        return s.toLongArray();
-    }
-    private long[] tunnelCells(int nx, int y, int nz, boolean headroom) {
-        LongOpenHashSet s = new LongOpenHashSet();
-        int layers = fh + (headroom ? 1 : 0);
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-            for (int fy = 0; fy < layers; fy++) s.add(BlockPos.asLong(nx+fx, y+fy, nz+fz));
-        return s.toLongArray();
-    }
-    private long[] belowCells(int x, int y, int z) {
-        long[] a = new long[fw*fw]; int i = 0;
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) a[i++] = BlockPos.asLong(x+fx, y-1, z+fz);
-        return a;
-    }
-
     // ======================= работа с клетками =======================
 
-    private int info(int x, int y, int z, @Nullable LongOpenHashSet cum) { return info(BlockPos.asLong(x, y, z), cum); }
-    private int info(long key, @Nullable LongOpenHashSet cum) {
+    private int info(long key, @Nullable LongOpenHashSet cum, @Nullable Long2IntOpenHashMap c) {
         if (cum != null && cum.contains(key)) return AIR;
-        return classify(key);
-    }
-    private int info(long key, @Nullable LongOpenHashSet cum, @Nullable Long2IntOpenHashMap cache) {
-        if (cum != null && cum.contains(key)) return AIR;
-        if (cache == null) return classify(key);
-        int v = cache.getOrDefault(key, Integer.MIN_VALUE);
-        if (v == Integer.MIN_VALUE) { v = classify(key); cache.put(key, v); }
+        if (c == null) return classify(key);
+        int v = c.getOrDefault(key, Integer.MIN_VALUE);
+        if (v == Integer.MIN_VALUE) { v = classify(key); c.put(key, v); }
         return v;
     }
     private int info(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) { return info(BlockPos.asLong(x, y, z), cum, c); }
+
+    private int tinfo(long key) {
+        long now = level.getGameTime();
+        if (tickStamp != now) { tickCache.clear(); tickStamp = now; }
+        int v = tickCache.getOrDefault(key, Integer.MIN_VALUE);
+        if (v == Integer.MIN_VALUE) { v = classify(key); tickCache.put(key, v); }
+        return v;
+    }
 
     private int classify(long key) {
         BlockPos p = BlockPos.of(key);
@@ -473,14 +583,15 @@ public class BotNavigation extends GroundPathNavigation {
         if (st.is(BlockTags.FIRE) || st.is(Blocks.CACTUS) || st.is(Blocks.WITHER_ROSE)
                 || st.is(Blocks.LAVA_CAULDRON) || st.is(Blocks.CAMPFIRE) || st.is(Blocks.SOUL_CAMPFIRE)) return DANGER;
         int bt = breakTicks(st, p);
-        if (st.is(Blocks.MAGMA_BLOCK)) return MAGMA | (bt << 3) | (255 << 16) | (1 << 24);
+        int falling = (st.getBlock() instanceof FallingBlock) ? (1 << 25) : 0;
+        if (st.is(Blocks.MAGMA_BLOCK)) return MAGMA | (bt << 3) | (255 << 16) | (1 << 24) | falling;
         var shape = st.getCollisionShape(level, p);
         if (shape.isEmpty()) return st.getFluidState().is(FluidTags.WATER) ? WATER : AIR;
         double top = shape.max(Direction.Axis.Y), min = shape.min(Direction.Axis.Y);
         int type = (min <= 1e-4 && top <= 1.0001) ? GROUND : SOLID;
         int t8 = Mth.clamp((int) Math.round(Math.min(top, 1.0) * 255), 0, 255);
         int full = (top >= 0.999 && top <= 1.001) ? 1 : 0;
-        return type | (bt << 3) | (t8 << 16) | (full << 24);
+        return type | (bt << 3) | (t8 << 16) | (full << 24) | falling;
     }
     private int breakTicks(BlockState st, BlockPos p) {
         float hard = st.getDestroySpeed(level, p);
@@ -490,99 +601,102 @@ public class BotNavigation extends GroundPathNavigation {
         return Mth.clamp((int) Math.ceil(hard * div / breakSpeed), 1, UNBREAKABLE - 1);
     }
     private static int type(int i) { return i & 7; }
-    private static int bt(int i) { return (i >> 3) & 8191; }
-    private static double top(int i) { return ((i >> 16) & 255) / 255.0; }
-    private static boolean full(int i) { return ((i >> 24) & 1) != 0; }
+    private static int bt(int i) { return (i >>> 3) & 8191; }
+    private static boolean full(int i) { return ((i >>> 24) & 1) != 0; }
+    private static boolean falling(int i) { return ((i >>> 25) & 1) != 0; }
     private static boolean clear(int i) { int t = type(i); return t == AIR || t == WATER; }
-    private double supportTop(int i) { int t = type(i); if (t == GROUND) return top(i); if (t == SOLID && full(i)) return 1.0; return -1; }
-    private boolean breakable(long k, LongOpenHashSet cum, Long2IntOpenHashMap c) { int i = info(k, cum, c); int t = type(i); return (t == GROUND || t == SOLID) && bt(i) < UNBREAKABLE; }
-    private boolean breakable(long k, LongOpenHashSet cum) { return breakable(k, cum, null); }
+    private static int supportTopQ(int i) {
+        int t = type(i);
+        if (t == GROUND) return (i >>> 16) & 255;
+        if (t == SOLID && full(i)) return 255;
+        return -1;
+    }
+    private boolean breakable(long k, LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        int i = info(k, cum, c); int t = type(i); return (t == GROUND || t == SOLID) && bt(i) < UNBREAKABLE;
+    }
 
     private boolean bodyClear(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) for (int fy = 0; fy < fh; fy++)
             if (!clear(info(x+fx, y+fy, z+fz, cum, c))) return false;
         return true;
     }
-    private boolean allClear(long[] cells, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        for (long k : cells) if (!clear(info(k, cum, c))) return false; return true;
+    private boolean allClear(long[] cells, int n, LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        for (int i = 0; i < n; i++) if (!clear(info(cells[i], cum, c))) return false; return true;
     }
     private boolean supAny(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-            if (supportTop(info(x+fx, y, z+fz, cum, c)) >= 0) return true;
+            if (supportTopQ(info(x+fx, y, z+fz, cum, c)) >= 0) return true;
         return false;
     }
-    private double maxSupport(int x, int y, int z, LongOpenHashSet cum) {
-        double m = -1;
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) m = Math.max(m, supportTop(info(x+fx, y, z+fz, cum)));
-        return m;
+    private double maxSupport(int x, int y, int z, @Nullable LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        int q = -1;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
+            int s = supportTopQ(info(x+fx, y, z+fz, cum, c));
+            if (s > q) q = s;
+        }
+        return q < 0 ? -1 : q / 255.0;
     }
     private boolean dangerBelow(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) { int t = type(info(x+fx, y, z+fz, cum, c)); if (t == LAVA || t == DANGER || t == MAGMA) return true; }
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
+            int t = type(info(x+fx, y, z+fz, cum, c)); if (t == LAVA || t == DANGER || t == MAGMA) return true;
+        }
         return false;
     }
     private boolean lavaAdj(long k, LongOpenHashSet cum, Long2IntOpenHashMap c) {
         BlockPos p = BlockPos.of(k);
-        int[][] n = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1},{0,1,0}};
-        for (int[] o : n) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == LAVA) return true;
+        for (int[] o : NEIGH) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == LAVA) return true;
         return false;
     }
-    private boolean lavaAdj(long k, LongOpenHashSet cum) { return lavaAdj(k, cum, null); }
 
-    @Nullable private double[] standable(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        double gtop = -1; boolean water = false, any = false;
+    private int standable(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        int gtop = -1; boolean water = false, any = false;
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
-            int bi = info(x+fx, y-1, z+fz, cum, c);
-            double st = supportTop(bi);
-            if (st >= 0) { any = true; if (type(bi) == MAGMA) return null; gtop = Math.max(gtop, st); }
+            int q = supportTopQ(info(x+fx, y-1, z+fz, cum, c));
+            if (q >= 0) { any = true; if (q > gtop) gtop = q; }
             for (int fy = 0; fy < fh; fy++) {
                 int i = info(x+fx, y+fy, z+fz, cum, c);
-                if (!clear(i)) return null;
+                if (!clear(i)) return -1;
                 if (fy == 0 && type(i) == WATER) water = true;
             }
         }
-        if (!any) return null;
-        if (gtop < 0.999) for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
-            if (!clear(info(x+fx, y+fh, z+fz, cum, c))) return null;
-        return new double[]{gtop, water ? 1 : 0};
+        if (!any) return -1;
+        if (gtop < 255) for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
+            if (!clear(info(x+fx, y+fh, z+fz, cum, c))) return -1;
+        return gtop | (water ? 256 : 0);
     }
 
-    private double[] eye(SNode n, Long2IntOpenHashMap c) {
-        double[] s = standable(n.x, n.y, n.z, n.cum, c);
-        double gy = n.y - 1 + (s != null ? s[0] : 1.0);
-        return new double[]{n.x + fw/2.0, gy + mob.getEyeHeight(), n.z + fw/2.0};
-    }
-
-    @Nullable private long[] collectBreaks(long[] cells, double[] eye, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        LongOpenHashSet cand = new LongOpenHashSet();
-        for (long k : cells) {
-            int i = info(k, cum, c); int t = type(i);
+    @Nullable private long[] collectBreaks(long[] cells, int n, double ex, double ey, double ez,
+                                           LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        int out = 0;
+        for (int i = 0; i < n; i++) {
+            long k = cells[i];
+            int inf = info(k, cum, c); int t = type(inf);
             if (t == AIR || t == WATER) continue;
-            if (t == DANGER || t == LAVA || t == MAGMA || bt(i) >= UNBREAKABLE) return null;
+            if (t == DANGER || t == LAVA || t == MAGMA || bt(inf) >= UNBREAKABLE) return null;
             if (lavaAdj(k, cum, c)) return null;
             BlockPos p = BlockPos.of(k);
-            double dx = p.getX()+0.5-eye[0], dy = p.getY()+0.5-eye[1], dz = p.getZ()+0.5-eye[2];
+            double dx = p.getX()+0.5-ex, dy = p.getY()+0.5-ey, dz = p.getZ()+0.5-ez;
             if (dx*dx + dy*dy + dz*dz > REACH*REACH) return null;
-            cand.add(k);
+            cells[out++] = k;
         }
-        if (cand.isEmpty()) return new long[0];
-        for (long k : cand) if (!rayClear(eye, BlockPos.of(k), cand, cum, c)) return null;
-        return cand.toLongArray();
+        if (out == 0) return EMPTY_BREAKS;
+        for (int i = 0; i < out; i++) if (!rayClear(ex, ey, ez, BlockPos.of(cells[i]), cells, out, cum, c)) return null;
+        return Arrays.copyOf(cells, out);
     }
     private double breakCost(long[] br, LongOpenHashSet cum, Long2IntOpenHashMap c) {
         double cost = 0;
         for (long k : br) {
             cost += bt(info(k, cum, c)) + 5;
             BlockPos p = BlockPos.of(k);
-            int[][] n = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1},{0,1,0}};
-            for (int[] o : n) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == WATER) cost += 20;
+            for (int[] o : NEIGH) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == WATER) cost += 20;
             int above = info(p.getX(), p.getY()+1, p.getZ(), cum, c);
-            if (bt(above) < UNBREAKABLE && level.getBlockState(p.above()).getBlock() instanceof FallingBlock) cost += bt(above);
+            if (bt(above) < UNBREAKABLE && falling(above)) cost += bt(above);
         }
         return cost;
     }
 
-    private boolean rayClear(double[] eye, BlockPos target, LongOpenHashSet breakSet, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        double ex = eye[0], ey = eye[1], ez = eye[2];
+    private boolean rayClear(double ex, double ey, double ez, BlockPos target, long[] set, int n,
+                             LongOpenHashSet cum, Long2IntOpenHashMap c) {
         double dx = target.getX()+0.5-ex, dy = target.getY()+0.5-ey, dz = target.getZ()+0.5-ez;
         int x = Mth.floor(ex), y = Mth.floor(ey), z = Mth.floor(ez);
         int sx = dx > 0 ? 1 : -1, sy = dy > 0 ? 1 : -1, sz = dz > 0 ? 1 : -1;
@@ -593,7 +707,9 @@ public class BotNavigation extends GroundPathNavigation {
         for (int i = 0; i < 64; i++) {
             if (x == target.getX() && y == target.getY() && z == target.getZ()) return true;
             long k = BlockPos.asLong(x, y, z);
-            if (!breakSet.contains(k) && !clear(info(k, cum, c))) return false;
+            boolean inSet = false;
+            for (int j = 0; j < n; j++) if (set[j] == k) { inSet = true; break; }
+            if (!inSet && !clear(info(k, cum, c))) return false;
             if (tmx < tmy && tmx < tmz) { x += sx; tmx += tdx; }
             else if (tmy < tmz) { y += sy; tmy += tdy; }
             else { z += sz; tmz += tdz; }
@@ -604,14 +720,10 @@ public class BotNavigation extends GroundPathNavigation {
     private int[] startCell() {
         int ax = Mth.floor(mob.getX() - fw/2.0 + 0.5), az = Mth.floor(mob.getZ() - fw/2.0 + 0.5);
         int ay = Mth.floor(mob.getY() + 0.5);
-        for (int o : new int[]{0, -1, 1, -2, -3}) {
-            if (standable(ax, ay+o, az, null, null) != null) {
-                dbg("STARTCELL pos={} anchor={},{},{} dy={} -> OK", fmt(mob.position()), ax, ay, az, o);
-                return new int[]{ax, ay+o, az};
-            }
+        for (int o : START_OFFSETS) {
+            if (standable(ax, ay+o, az, null, null) >= 0) return new int[]{ax, ay+o, az};
         }
         boolean g = mob.onGround();
-        dbg("STARTCELL pos={} anchor={},{},{} none-standable onGround={} -> {}", fmt(mob.position()), ax, ay, az, g, g ? "fallback" : "NULL");
         return g ? new int[]{ax, ay, az} : null;
     }
 
@@ -630,40 +742,49 @@ public class BotNavigation extends GroundPathNavigation {
         if (path == null || path.isDone()) { cancelDig(); return; }
         if (tracked != null) {
             if (!tracked.isAlive() || tracked.isRemoved()) { dbg("tracked dead -> stop"); stop(); return; }
-            if (now % 5 == 0 && now >= failUntil && !tracked.blockPosition().equals(trackedCell) && now - lastRepath >= 10) {
-                dbg("tracked moved {} -> repath", tracked.blockPosition());
-                trackedCell = tracked.blockPosition();
-                Path p = search(trackedCell, 0); lastRepath = now;
-                if (p == null) failUntil = now + 40;
+            double dSq = mob.distanceToSqr(tracked);
+            int interval = dSq <= 64 ? 5 : dSq <= 400 ? 10 : 20;
+            if (now - lastTrackCheck >= interval) {
+                lastTrackCheck = now;
+                if (now >= failUntil && now - lastRepath >= 10) {
+                    BlockPos tc = tracked.blockPosition();
+                    if (!tc.equals(trackedCell)) {
+                        trackedCell = tc;
+                        int d = pathGoal == null ? Integer.MAX_VALUE
+                                : Math.abs(tc.getX()-pathGoal.getX()) + Math.abs(tc.getY()-pathGoal.getY()) + Math.abs(tc.getZ()-pathGoal.getZ());
+                        if (d > 2) {
+                            dbg("tracked moved {} -> repath", tc);
+                            Path p = search(tc, 0); lastRepath = now;
+                            if (p == null) failUntil = now + 40;
+                        }
+                    }
+                }
             }
         }
         if (stepIndex >= steps.size()) return;
         Step s = steps.get(stepIndex);
-        if (stepIndex != lastLoggedStep) {
+        if (DEBUG && stepIndex != lastLoggedStep) {
             lastLoggedStep = stepIndex;
-            dbg("STEP {} dest={},{},{} clearCells={} hasSolid={} support={}", stepIndex, s.x, s.y, s.z, s.clear.length, hasSolid(s), f2(maxSupport(s.x, s.y-1, s.z, null)));
+            dbg("STEP {} dest={},{},{} clearCells={} hasSolid={} support={}", stepIndex, s.x, s.y, s.z, s.clear.length, hasSolidT(s), f2(maxSupportT(s.x, s.y-1, s.z)));
         }
-        if (!stepValid(s)) {
+        int flags = checkStep(s);
+        if ((flags & 1) == 0) {
             dbg("REPATH reason=stepInvalid step={}", stepIndex);
             dumpNow("stepInvalid");
-            // Не дрейфовать по старому wanted, пока репас заторможен.
             mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0.0);
             repath(now);
             return;
         }
-        if (hasSolid(s)) {
+        if ((flags & 2) != 0) {
             if (!canBreak()) {
-                // Мирный контекст, а в шаге твёрдый блок (поставили в путь / остаток боевого плана) — обходим, не копаем.
                 mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0.0);
                 repath(now);
                 return;
             }
             digTick(s); stuckTicks = 0; walkStall = 0;
-        }
-        else {
+        } else {
             walkTick(s); detectStuck(); digStall = 0;
             if (digTarget == null) {
-                // Дрейф = горизонтальный уход от центра шага; перепад высот сюда не мешает (падения/шаги вверх).
                 double ddx = mob.getX() - (s.x + fw/2.0), ddz = mob.getZ() - (s.z + fw/2.0);
                 if (ddx*ddx + ddz*ddz > 9) {
                     dbg("REPATH reason=drift step={}", stepIndex);
@@ -679,25 +800,49 @@ public class BotNavigation extends GroundPathNavigation {
         Path p = search(goalPos, goalAccuracy); lastRepath = now;
         if (p == null) { failUntil = now + 40; dbg("repath NULL -> stop"); stop(); }
     }
-    private boolean hasSolid(Step s) {
-        for (long k : s.clear) { int t = type(info(k, null)); if (t == GROUND || t == SOLID) return true; }
+
+    private int checkStep(Step s) {
+        if (!supAnyT(s.x, s.y-1, s.z)) return 0;
+        int flags = 1;
+        for (long k : s.clear) {
+            int i = tinfo(k); int t = type(i);
+            if (t == LAVA || t == DANGER || t == MAGMA) return 0;
+            if (t == GROUND || t == SOLID) {
+                if (bt(i) >= UNBREAKABLE) return 0;
+                flags |= 2;
+            }
+        }
+        return flags;
+    }
+    private boolean hasSolidT(Step s) {
+        for (long k : s.clear) { int t = type(tinfo(k)); if (t == GROUND || t == SOLID) return true; }
         return false;
     }
-    private boolean stepValid(Step s) {
-        if (!supAny(s.x, s.y-1, s.z, null, null)) return false;
-        for (long k : s.clear) {
-            int i = info(k, null); int t = type(i);
-            if (t == LAVA || t == DANGER || t == MAGMA) return false;
-            if ((t == GROUND || t == SOLID) && bt(i) >= UNBREAKABLE) return false;
-        }
-        return true;
+    private boolean currentStepValid() { return stepIndex < steps.size() && (checkStep(steps.get(stepIndex)) & 1) != 0; }
+
+    private boolean supAnyT(int x, int y, int z) {
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++)
+            if (supportTopQ(tinfo(BlockPos.asLong(x+fx, y, z+fz))) >= 0) return true;
+        return false;
     }
-    private boolean currentStepValid() { return stepIndex < steps.size() && stepValid(steps.get(stepIndex)); }
+    private double maxSupportT(int x, int y, int z) {
+        int q = -1;
+        for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
+            int s = supportTopQ(tinfo(BlockPos.asLong(x+fx, y, z+fz)));
+            if (s > q) q = s;
+        }
+        return q < 0 ? -1 : q / 255.0;
+    }
+    private boolean lavaAdjT(long k) {
+        BlockPos p = BlockPos.of(k);
+        for (int[] o : NEIGH) if (type(tinfo(BlockPos.asLong(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2]))) == LAVA) return true;
+        return false;
+    }
 
     private void walkTick(Step s) {
         cancelDig();
         double cx = s.x + fw/2.0, cz = s.z + fw/2.0;
-        double gy = s.y - 1 + Math.max(0.5, maxSupport(s.x, s.y-1, s.z, null));
+        double gy = s.y - 1 + Math.max(0.5, maxSupportT(s.x, s.y-1, s.z));
         mob.getMoveControl().setWantedPosition(cx, gy, cz, speedModifier);
         double r = fw == 1 ? 0.3 : 0.2;
         double dx = mob.getX()-cx, dz = mob.getZ()-cz;
@@ -707,7 +852,10 @@ public class BotNavigation extends GroundPathNavigation {
             dbg("WALK step={} want={} gy={} pos={} dXZ={} dY={} r={} onGround={} arrived={} stall={}",
                     stepIndex, f2(cx)+","+f2(cz), f2(gy), fmt(mob.position()), f2(Math.hypot(dx,dz)), f2(Math.abs(mob.getY()-gy)), r, mob.onGround(), arrived, walkStall);
         }
-        if (arrived) { path.advance(); stepIndex++; cSteps++; stuckTicks = 0; walkStall = 0; }
+        if (arrived) {
+            path.advance(); stepIndex++; cSteps++; stuckTicks = 0; walkStall = 0;
+            if (stepIndex >= steps.size()) path.advance();
+        }
         else if (walkStall == 60) { cWalkStall++; dumpNow("walk-stall-60t"); }
     }
 
@@ -719,27 +867,58 @@ public class BotNavigation extends GroundPathNavigation {
         if (stuckTicks > 40) { stuckTicks = 0; cStuckReset++; dbg("STUCK reset -> repath"); dumpNow("stuck-40t"); repath(level.getGameTime()); }
     }
 
+    private boolean cellInStep(Step s, long key) {
+        for (long k : s.clear) if (k == key) return true;
+        return false;
+    }
+
     private void digTick(Step s) {
         if (mob instanceof AnimatedAttacker aa && digTarget != null && !digTarget.equals(aa.getBreakingBlock())) { digTarget = null; digTicks = 0; lastStage = -1; }
-        Vec3 eye = new Vec3(mob.getX(), mob.getEyeY(), mob.getZ());
-        BlockPos pick = null; double bestD = Double.MAX_VALUE;
-        for (long k : s.clear) {
-            int i = info(k, null); int t = type(i);
-            if (t != GROUND && t != SOLID) continue;
-            if (bt(i) >= UNBREAKABLE || lavaAdj(k, null)) { dbg("DIG cell unbreakable/lava {} -> repath", BlockPos.of(k)); repath(level.getGameTime()); return; }
-            BlockPos p = BlockPos.of(k);
-            Vec3 c = Vec3.atCenterOf(p);
-            double d = eye.distanceToSqr(c);
-            if (d > REACH*REACH || d >= bestD) continue;
-            BlockHitResult hit = level.clip(new ClipContext(eye, c, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mob));
-            if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(p)) { bestD = d; pick = p; }
+        double ex = mob.getX(), ey = mob.getEyeY(), ez = mob.getZ();
+        long now = level.getGameTime();
+        BlockPos pick = digTarget;
+        if (pick != null) {
+            long pk = pick.asLong();
+            if (!cellInStep(s, pk)) pick = null;
+            else {
+                int i = tinfo(pk); int t = type(i);
+                if (bt(i) >= UNBREAKABLE || lavaAdjT(pk)) { dbg("DIG cell unbreakable/lava {} -> repath", pick); repath(now); return; }
+                if (t != GROUND && t != SOLID) pick = null;
+                else {
+                    double dx = pick.getX()+0.5-ex, dy = pick.getY()+0.5-ey, dz = pick.getZ()+0.5-ez;
+                    if (dx*dx + dy*dy + dz*dz > REACH*REACH) pick = null;
+                    else {
+                        double mx = ex-digClipX, my = ey-digClipY, mz = ez-digClipZ;
+                        if (now - digClipTick >= 5 || mx*mx + my*my + mz*mz > 1e-4) {
+                            digClipTick = now; digClipX = ex; digClipY = ey; digClipZ = ez;
+                            BlockHitResult hit = level.clip(new ClipContext(new Vec3(ex, ey, ez), Vec3.atCenterOf(pick), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mob));
+                            if (!(hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(pick))) pick = null;
+                        }
+                    }
+                }
+            }
         }
-        if (pick == null) { digStall++; if (digStall == 1 || digStall % 40 == 0) { dbg("DIG no-pick (reach/LOS) step={} stall={}", stepIndex, digStall); dumpNow("dig-no-pick"); } repath(level.getGameTime()); return; }
+        if (pick == null) {
+            double bestD = Double.MAX_VALUE;
+            for (long k : s.clear) {
+                int i = tinfo(k); int t = type(i);
+                if (t != GROUND && t != SOLID) continue;
+                if (bt(i) >= UNBREAKABLE || lavaAdjT(k)) { dbg("DIG cell unbreakable/lava {} -> repath", BlockPos.of(k)); repath(now); return; }
+                BlockPos p = BlockPos.of(k);
+                double dx = p.getX()+0.5-ex, dy = p.getY()+0.5-ey, dz = p.getZ()+0.5-ez;
+                double d = dx*dx + dy*dy + dz*dz;
+                if (d > REACH*REACH || d >= bestD) continue;
+                BlockHitResult hit = level.clip(new ClipContext(new Vec3(ex, ey, ez), Vec3.atCenterOf(p), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mob));
+                if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(p)) { bestD = d; pick = p; }
+            }
+            if (pick == null) { digStall++; if (digStall == 1 || digStall % 40 == 0) { dbg("DIG no-pick (reach/LOS) step={} stall={}", stepIndex, digStall); dumpNow("dig-no-pick"); } repath(now); return; }
+            digClipTick = now; digClipX = ex; digClipY = ey; digClipZ = ez;
+        }
         if (!pick.equals(digTarget)) {
             cancelDig(); digTarget = pick; digTicks = 0; lastStage = -1; digStall = 0;
-            digRequired = Math.max(1, bt(info(pick.asLong(), null)));
+            digRequired = Math.max(1, bt(tinfo(pick.asLong())));
             if (mob instanceof AnimatedAttacker aa && mob instanceof PathfinderMob pm) aa.startBreakingBlock(pm, pick);
-            dbg("DIG start target={} required={}t eye={}", pick, digRequired, fmt(eye));
+            dbg("DIG start target={} required={}t", pick, digRequired);
         }
         Vec3 c = Vec3.atCenterOf(pick);
         double dx = c.x-mob.getX(), dz = c.z-mob.getZ();
@@ -783,7 +962,7 @@ public class BotNavigation extends GroundPathNavigation {
     }
     private void cancelDig() {
         if (digTarget != null && level instanceof ServerLevel sl) sl.destroyBlockProgress(mob.getId(), digTarget, -1);
-        digTarget = null; digTicks = 0; lastStage = -1;
+        digTarget = null; digTicks = 0; lastStage = -1; digClipTick = 0;
         if (mob instanceof AnimatedAttacker aa) { aa.setBreakingBlock(null); aa.setAttackingState(false); aa.setAttackTicks(0); }
     }
 }
