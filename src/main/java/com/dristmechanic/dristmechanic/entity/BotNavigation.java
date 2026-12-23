@@ -47,11 +47,13 @@ import java.util.PriorityQueue;
  *  4) Шаги валидируются лениво каждый тик; репас только когда текущий шаг реально сломан.
  *  5) Ломаем минимальный набор клеток (как Baritone): горизонталь — fh слоёв, слой над головой —
  *     только при неполной опоре; опорный блок назначения никогда не ломается.
+ *  6) Ломание — только боевой/рабочий контекст (canBreak): трекинг цели или mob.isAggressive()
+ *     (SmartMelee/рейды/RemoveCropGoal ставят его в start()). Мирная прогулка — walk-only A*.
  */
 public class BotNavigation extends GroundPathNavigation {
 
     // ===================== ОТЛАДКА =====================
-    public static boolean DEBUG = true;
+    public static boolean DEBUG = false;
     private static final Logger LOG = LoggerFactory.getLogger("DristBotNav");
 
     private int cSearch, cSearchFail, cBuild, cSteps, cBroken, cRepath, cStuckReset, cShouldRecompute, cDigStall, cWalkStall;
@@ -129,6 +131,10 @@ public class BotNavigation extends GroundPathNavigation {
 
     public void setBreakSpeed(double v) { this.breakSpeed = Math.max(0.05, v); }
 
+    /** Ломание разрешено только в бою/работе: трекинг живой цели или aggressive
+     *  (SmartMelee/MoveToRaidCenter/RemoveCropGoal ставят его в start(), прогулка — никогда). */
+    private boolean canBreak() { return tracked != null || mob.isAggressive(); }
+
     // ======================= совместимость с PathNavigation =======================
 
     @Override protected Vec3 getTempMobPos() { return new Vec3(mob.getX(), mob.getY(), mob.getZ()); }
@@ -147,10 +153,9 @@ public class BotNavigation extends GroundPathNavigation {
             return path;
         }
         dbg("createPath(Entity) target={} cell={} acc={}", cell, cell, accuracy);
-        Path p = createPath(cell, accuracy);
-        // createPath(BlockPos) сбрасывает трекинг (статическая цель) — восстанавливаем для сущности.
+        // Трекинг ставим ДО поиска: от него зависит режим ломания (canBreak).
         this.tracked = target; this.trackedCell = cell;
-        return p;
+        return pathTo(cell, accuracy);
     }
 
     @Override public boolean moveTo(Entity target, double speed) {
@@ -164,6 +169,10 @@ public class BotNavigation extends GroundPathNavigation {
         if (level.isClientSide) return null;
         // Статическая цель: трекинг сущности не должен перехватывать путь.
         this.tracked = null; this.trackedCell = null;
+        return pathTo(pos, accuracy);
+    }
+
+    private Path pathTo(BlockPos pos, int accuracy) {
         long now = level.getGameTime();
         if (path != null && !path.isDone() && pos.equals(pathGoal) && currentStepValid()) {
             this.goalPos = pos; this.goalAccuracy = accuracy;
@@ -353,6 +362,7 @@ public class BotNavigation extends GroundPathNavigation {
 
     private List<Move> moves(SNode cur, Long2IntOpenHashMap cache, double walk) {
         List<Move> out = new ArrayList<>(24);
+        boolean breakOk = canBreak();
         int x = cur.x, y = cur.y, z = cur.z;
         double[] eye = eye(cur, cache);
         int step = (int) Math.floor(mob.getAttributeValue(Attributes.STEP_HEIGHT));
@@ -369,7 +379,7 @@ public class BotNavigation extends GroundPathNavigation {
                     double[] su = standable(nx, y+1, nz, cur.cum, cache);
                     if (su != null && bodyClear(x, y+fh, z, cur.cum, cache))
                         out.add(new Move(nx, y+1, nz, base + 3 + (su[1] > 0 ? 15 : 0), new long[0]));
-                    else if (supAny(nx, y, nz, cur.cum, cache)) {
+                    else if (breakOk && supAny(nx, y, nz, cur.cum, cache)) {
                         long[] br = collectBreaks(ascendCells(x, y, z, nx, nz), eye, cur.cum, cache);
                         if (br != null && br.length > 0) out.add(new Move(nx, y+1, nz, base + 3 + breakCost(br, cur.cum, cache), br));
                     }
@@ -381,17 +391,18 @@ public class BotNavigation extends GroundPathNavigation {
                 long[] shaft = shaftCells(nx, ny, nz, dd);
                 if (sd != null && allClear(shaft, cur.cum, cache))
                     out.add(new Move(nx, ny, nz, base + 4 + 2*dd + (sd[1] > 0 ? 15 : 0), new long[0]));
-                else if (supAny(nx, ny-1, nz, cur.cum, cache)) {
+                else if (breakOk && supAny(nx, ny-1, nz, cur.cum, cache)) {
                     long[] br = collectBreaks(shaft, eye, cur.cum, cache);
                     if (br != null && br.length > 0) out.add(new Move(nx, ny, nz, base + 4 + 2*dd + breakCost(br, cur.cum, cache), br));
                 }
             }
-            if (sw == null && supAny(nx, y-1, nz, cur.cum, cache)) {
+            if (breakOk && sw == null && supAny(nx, y-1, nz, cur.cum, cache)) {
                 boolean headroom = maxSupport(nx, y-1, nz, cur.cum) < 0.999;
                 long[] br = collectBreaks(tunnelCells(nx, y, nz, headroom), eye, cur.cum, cache);
                 if (br != null && br.length > 0) out.add(new Move(nx, y, nz, base + breakCost(br, cur.cum, cache), br));
             }
         }
+        if (!breakOk) return out;
         long[] below = belowCells(x, y, z);
         LongOpenHashSet solids = new LongOpenHashSet(); boolean ok = true;
         for (long b : below) {
@@ -640,7 +651,15 @@ public class BotNavigation extends GroundPathNavigation {
             repath(now);
             return;
         }
-        if (hasSolid(s)) { digTick(s); stuckTicks = 0; walkStall = 0; }
+        if (hasSolid(s)) {
+            if (!canBreak()) {
+                // Мирный контекст, а в шаге твёрдый блок (поставили в путь / остаток боевого плана) — обходим, не копаем.
+                mob.getMoveControl().setWantedPosition(mob.getX(), mob.getY(), mob.getZ(), 0.0);
+                repath(now);
+                return;
+            }
+            digTick(s); stuckTicks = 0; walkStall = 0;
+        }
         else {
             walkTick(s); detectStuck(); digStall = 0;
             if (digTarget == null) {
