@@ -55,6 +55,14 @@ import java.util.List;
  *  - Трекинг цели: интервал зависит от дистанции + пропуск поиска, если цель у конца пути.
  *  - Кэш клеток на тик для исполнения; digTick кэширует цель и LOS.
  *  - Путь корректно достигает isDone() на последнем шаге.
+ *
+ * Производительность (v2, геймплей идентичен):
+ *  - Троттлинг репаса покрывает и завершённые пути: ветка SmartMelee "isDone -> moveTo каждый тик"
+ *    больше не запускает полный A* каждый тик (главный источник лага при 100+ ботах).
+ *  - info(): сначала кэш, cum-override только для не-воздуха и непустого cum (меньше хешей).
+ *  - lavaAdj и число водяных соседей мемоизированы в старших битах cellCache (cum-независимы).
+ *  - standable мемоизирован для узлов с пустым cum (открытый рельеф).
+ *  - Соседние ключи через unpack+asLong без BlockPos.of в горячих циклах.
  */
 public class BotNavigation extends GroundPathNavigation {
 
@@ -117,6 +125,14 @@ public class BotNavigation extends GroundPathNavigation {
     private static final LongOpenHashSet EMPTY_CUM = new LongOpenHashSet(0);
     private static final int RECOMPUTE_LOOKAHEAD = 4;
 
+    // Минимальный интервал между полными поисками (в тиках), в т.ч. для завершённых путей.
+    private static final int MIN_REPATH_INTERVAL = 10;
+    // Старшие биты значения cellCache (classify занимает биты 0..25):
+    private static final int LAVA_ADJ_VALID = 1 << 26;   // лава-соседство посчитано
+    private static final int LAVA_ADJ_YES   = 1 << 27;   // рядом есть лава
+    private static final int WATER_ADJ_SHIFT = 28;       // bits 28..30: (число водяных соседей + 1), 0 = не посчитано
+    private static final int WATER_ADJ_MASK  = 7;
+
     private final int fw, fh;
     private double breakSpeed = 1.0;
 
@@ -140,6 +156,7 @@ public class BotNavigation extends GroundPathNavigation {
 
     private final Long2ObjectOpenHashMap<SNode> nodeMap = new Long2ObjectOpenHashMap<>(1024);
     private final Long2IntOpenHashMap cellCache = new Long2IntOpenHashMap(4096);
+    private final Long2IntOpenHashMap standCache = new Long2IntOpenHashMap(1024);
     private SNode[] heap = new SNode[0];
     private int heapSize;
     private Move[] movePool = new Move[0];
@@ -201,7 +218,8 @@ public class BotNavigation extends GroundPathNavigation {
         }
         this.goalPos = pos; this.goalAccuracy = accuracy;
         if (now < failUntil) { dbg("createPath BLOCKED failUntil={} now={} pos={}", failUntil, now, pos); return null; }
-        if (now - lastRepath < 10 && path != null && !path.isDone()) {
+        // Троттлинг и для завершённых путей: иначе ветка "isDone -> moveTo" в goal запускает полный A* каждый тик.
+        if (path != null && now - lastRepath < MIN_REPATH_INTERVAL) {
             dbg("createPath THROTTLE pos={}", pos);
             return pos.equals(pathGoal) ? path : null;
         }
@@ -328,7 +346,7 @@ public class BotNavigation extends GroundPathNavigation {
         int stepH = (int) Math.floor(mob.getAttributeValue(Attributes.STEP_HEIGHT));
         int maxDrop = Math.max(1, (int) Math.floor(mob.getAttributeValue(Attributes.SAFE_FALL_DISTANCE)));
         ensureBuffers(maxExp, maxDrop);
-        nodeMap.clear(); cellCache.clear();
+        nodeMap.clear(); cellCache.clear(); standCache.clear();
         for (int i = 0; i < heapSize; i++) heap[i] = null; // освобождаем узлы прошлого поиска
         heapSize = 0;
 
@@ -506,7 +524,7 @@ public class BotNavigation extends GroundPathNavigation {
             long b = cellScratch[i];
             int t = type(info(b, cum, cache));
             if (t == GROUND || t == SOLID) {
-                if (!breakable(b, cum, cache) || lavaAdj(b, cum, cache)) { ok = false; break; }
+                if (!breakable(b, cum, cache) || lavaAdj(b, cache)) { ok = false; break; }
                 breakScratch[m++] = b;
             }
         }
@@ -557,11 +575,21 @@ public class BotNavigation extends GroundPathNavigation {
 
     // ======================= работа с клетками =======================
 
+    // Распаковка ключа BlockPos (битовая раскладка vanilla 1.18+: x@38(26), z@12(26), y@0(12)).
+    private static int unpackX(long k) { return (int)(k >> 38); }
+    private static int unpackY(long k) { return (int)(k << 52 >> 52); }
+    private static int unpackZ(long k) { return (int)(k << 26 >> 38); }
+
     private int info(long key, @Nullable LongOpenHashSet cum, @Nullable Long2IntOpenHashMap c) {
-        if (cum != null && cum.contains(key)) return AIR;
-        if (c == null) return classify(key);
+        if (c == null) {
+            if (cum != null && !cum.isEmpty() && cum.contains(key)) return AIR;
+            return classify(key);
+        }
         int v = c.getOrDefault(key, Integer.MIN_VALUE);
         if (v == Integer.MIN_VALUE) { v = classify(key); c.put(key, v); }
+        // cum превращает только твёрдые клетки в воздух; для воздуха/воды проверка не нужна.
+        int t = v & 7;
+        if (t != AIR && t != WATER && cum != null && !cum.isEmpty() && cum.contains(key)) return AIR;
         return v;
     }
     private int info(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) { return info(BlockPos.asLong(x, y, z), cum, c); }
@@ -642,13 +670,46 @@ public class BotNavigation extends GroundPathNavigation {
         }
         return false;
     }
-    private boolean lavaAdj(long k, LongOpenHashSet cum, Long2IntOpenHashMap c) {
-        BlockPos p = BlockPos.of(k);
-        for (int[] o : NEIGH) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == LAVA) return true;
+    // Лава никогда не попадает в cum (collectBreaks её отбраковывает) => результат cum-независим и кэшируется.
+    private boolean lavaAdj(long k, Long2IntOpenHashMap c) {
+        if (c != null) {
+            int v = info(k, null, c);
+            if ((v & LAVA_ADJ_VALID) != 0) return (v & LAVA_ADJ_YES) != 0;
+            boolean adj = lavaAdjRaw(k, c);
+            c.put(k, v | LAVA_ADJ_VALID | (adj ? LAVA_ADJ_YES : 0));
+            return adj;
+        }
+        return lavaAdjRaw(k, null);
+    }
+    private boolean lavaAdjRaw(long k, Long2IntOpenHashMap c) {
+        int x = unpackX(k), y = unpackY(k), z = unpackZ(k);
+        for (int[] o : NEIGH) if (type(info(x+o[0], y+o[1], z+o[2], null, c)) == LAVA) return true;
         return false;
+    }
+    // Число водяных соседей likewise cum-независимо (вода не попадает в cum).
+    private int waterAdjCount(long k, Long2IntOpenHashMap c) {
+        int v = info(k, null, c);
+        int enc = (v >>> WATER_ADJ_SHIFT) & WATER_ADJ_MASK;
+        if (enc != 0) return enc - 1;
+        int x = unpackX(k), y = unpackY(k), z = unpackZ(k), n = 0;
+        for (int[] o : NEIGH) if (type(info(x+o[0], y+o[1], z+o[2], null, c)) == WATER) n++;
+        if (c != null) c.put(k, v | ((n + 1) << WATER_ADJ_SHIFT));
+        return n;
     }
 
     private int standable(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
+        // При пустом cum результат зависит только от мира (стабилен внутри поиска) -> мемоизируем.
+        if (c != null && (cum == null || cum.isEmpty())) {
+            long k = BlockPos.asLong(x, y, z);
+            int cv = standCache.getOrDefault(k, Integer.MIN_VALUE);
+            if (cv != Integer.MIN_VALUE) return cv;
+            int r = standableRaw(x, y, z, cum, c);
+            standCache.put(k, r);
+            return r;
+        }
+        return standableRaw(x, y, z, cum, c);
+    }
+    private int standableRaw(int x, int y, int z, LongOpenHashSet cum, Long2IntOpenHashMap c) {
         int gtop = -1; boolean water = false, any = false;
         for (int fx = 0; fx < fw; fx++) for (int fz = 0; fz < fw; fz++) {
             int q = supportTopQ(info(x+fx, y-1, z+fz, cum, c));
@@ -673,9 +734,9 @@ public class BotNavigation extends GroundPathNavigation {
             int inf = info(k, cum, c); int t = type(inf);
             if (t == AIR || t == WATER) continue;
             if (t == DANGER || t == LAVA || t == MAGMA || bt(inf) >= UNBREAKABLE) return null;
-            if (lavaAdj(k, cum, c)) return null;
-            BlockPos p = BlockPos.of(k);
-            double dx = p.getX()+0.5-ex, dy = p.getY()+0.5-ey, dz = p.getZ()+0.5-ez;
+            if (lavaAdj(k, c)) return null;
+            int px = unpackX(k), py = unpackY(k), pz = unpackZ(k);
+            double dx = px+0.5-ex, dy = py+0.5-ey, dz = pz+0.5-ez;
             if (dx*dx + dy*dy + dz*dz > REACH*REACH) return null;
             cells[out++] = k;
         }
@@ -687,9 +748,9 @@ public class BotNavigation extends GroundPathNavigation {
         double cost = 0;
         for (long k : br) {
             cost += bt(info(k, cum, c)) + 5;
-            BlockPos p = BlockPos.of(k);
-            for (int[] o : NEIGH) if (type(info(p.getX()+o[0], p.getY()+o[1], p.getZ()+o[2], cum, c)) == WATER) cost += 20;
-            int above = info(p.getX(), p.getY()+1, p.getZ(), cum, c);
+            cost += 20.0 * waterAdjCount(k, c);
+            int x = unpackX(k), y = unpackY(k), z = unpackZ(k);
+            int above = info(x, y+1, z, cum, c);
             if (bt(above) < UNBREAKABLE && falling(above)) cost += bt(above);
         }
         return cost;
